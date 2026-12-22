@@ -153,7 +153,11 @@ function addEffect(g, part, loop, pointerKey) {
     if (old) old.shader = 'VRM_USE_GLTFSHADER';
     const pbr = m.pbrMetallicRoughness ??= {};
     if (type === 'glow') {
-      delete m.extensions.KHR_materials_unlit; // unlit materials cannot glow
+      if (m.extensions.KHR_materials_unlit || m.extensions.VRMC_materials_mtoon) {
+        delete m.extensions.KHR_materials_unlit; // unlit materials cannot glow
+        pbr.metallicFactor = 0; // left out it means "chrome", which nobody saw while the part was unlit
+        pbr.roughnessFactor = Math.max(pbr.roughnessFactor ?? 0.9, 0.6);
+      }
       m.emissiveFactor = to.map(c => c * strength); // a dark start could be loaded as "never glows"
       if (pbr.baseColorTexture) m.emissiveTexture = structuredClone(pbr.baseColorTexture); else delete m.emissiveTexture;
       m.extensions.KHR_materials_emissive_strength = { emissiveStrength: GLOW };
