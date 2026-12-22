@@ -3,7 +3,8 @@ import * as THREE from 'three';
 import { OrbitControls } from '../vendor/OrbitControls.js';
 import { studio } from './room.js';
 import { newLoader } from './avatar.js';
-import { GlbEditor, readGlb } from './glb.js';
+import { GlbEditor } from './glb.js';
+import { openGlb } from './unpack.js';
 import { primsOf, shrinkFile, triangles } from './geometry.js';
 import { $, whole } from './ui.js';
 import { saveFile } from './save.js';
@@ -50,8 +51,8 @@ export async function openFile(f) {
   say(`Opening ${f.name}…`);
   $('lightWork').hidden = true;
   try {
-    const buffer = await f.arrayBuffer();
-    source = readGlb(buffer); file = f; result = null;
+    const opened = await openGlb(await f.arrayBuffer()), { buffer } = opened;
+    source = opened.source; file = f; result = null;
     count = triangles(primsOf(new GlbEditor(source)));
     $('lightWork').hidden = false; $('lightSave').hidden = true;
     $('lightInfo').textContent = `${f.name}: ${whole(count)} triangles, ${(f.size / 1048576).toFixed(1)} MB`;

@@ -2,7 +2,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from '../vendor/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '../vendor/three-vrm.module.min.js';
-import { GlbEditor, readGlb } from './glb.js';
+import { GlbEditor } from './glb.js';
+import { openGlb } from './unpack.js';
 import { clipLength } from './export.js';
 import { frontOf, humanBones, isUnder, isVrm0, parentsOf, restWorlds } from './rig.js';
 import { primData } from './plan.js';
@@ -29,14 +30,16 @@ export function newLoader() {
 }
 
 export async function loadAvatar(file) {
-  const buffer = await file.arrayBuffer();
-  const source = readGlb(buffer), { json } = source;
+  const { source, buffer } = await openGlb(await file.arrayBuffer()), { json } = source, world = !json.extensions?.VRMC_vrm && !json.extensions?.VRM;
+  if (world && /\.vrm$/i.test(file.name)) throw new Error('This file has no VRM avatar inside.');
+  if (world && !json.meshes?.length) throw new Error('There is no shape inside.');
   const loader = newLoader();
   loader.register(p => new VRMLoaderPlugin(p));
   const gltf = await loader.parseAsync(buffer, '');
-  const vrm = gltf.userData.vrm;
+  // A world object plays the part of an avatar without a body.
+  const vrm = world ? { scene: gltf.scene, humanoid: { getNormalizedBoneNode: () => null }, update() {} } : gltf.userData.vrm;
   if (!vrm) throw new Error('This file has no VRM avatar inside.');
-  VRMUtils.rotateVRM0(vrm);
+  if (!world) VRMUtils.rotateVRM0(vrm);
   vrm.scene.traverse(o => { o.frustumCulled = false; });
 
   // Arms down, only for looking at it.
@@ -59,6 +62,15 @@ export async function loadAvatar(file) {
 
   // Links between the file and the screen: nodes, and one entry for every primitive.
   const { parser } = gltf, nodes = [], entries = [], editor = new GlbEditor(source), defs = structuredClone(parser.json.materials ?? []);
+  const names = new Map();
+  defs.forEach((d, i) => { // parts go by the name of their material, so every name must be there once
+    d.name ||= world ? `Material ${i + 1}` : '';
+    if (d.emissiveFactor) d.emissiveFactor.length = 3;
+    if (!world) return;
+    const n = (names.get(d.name) ?? 0) + 1;
+    names.set(d.name, n);
+    if (n > 1) d.name += ` (${n})`;
+  });
   parser.associations.forEach((a, o) => {
     if (!a) return;
     if (a.nodes !== undefined) nodes[a.nodes] = o;
@@ -66,11 +78,23 @@ export async function loadAvatar(file) {
     const p = a.primitives ?? 0, material = json.meshes[a.meshes].primitives[p].material;
     if ((json.meshes[a.meshes].primitives[p].mode ?? 4) === 4) entries.push({ mesh: o, original: o.material, m: a.meshes, p, material, part: defs[material]?.name ?? '' });
   });
-  defs.forEach(d => { d.name ??= ''; if (d.emissiveFactor) d.emissiveFactor.length = 3; });
   const images = await Promise.all((json.textures ?? []).map((_, i) => parser.getDependency('texture', i).then(t => t?.image, () => null)));
   const avatar = { vrm, source, json, editor, parser, nodes, entries, defs, images, mixer, oldFace, old: isVrm0(json), unlit: !!json.extensionsUsed?.includes('KHR_materials_unlit'),
-    prims: new Map(), clipLength: clipLength(json), size: file.size, name: file.name, bones: humanBones(json), worlds: restWorlds(json) };
-  addGlances(avatar);
+    prims: new Map(), clipLength: clipLength(json), size: buffer.byteLength, world, name: file.name, bones: humanBones(json), worlds: restWorlds(json) };
+  const s = new THREE.Vector3();
+  if (world) { // only corners that a triangle uses; some files keep lost ones far away
+    const box = avatar.box = new THREE.Box3(), all = [], v = new THREE.Vector3();
+    for (const { m, p } of entries) { const data = primData(avatar, m, p), { at } = restPose(avatar, m, data); for (const i of data.index) { box.expandByPoint(v.fromArray(at, i * 3)); all.push(v.x, v.y, v.z); } }
+    box.getSize(s);
+    // One lost crumb far away must not make the real thing look tiny.
+    const most = new THREE.Box3(), n = all.length / 3;
+    for (const k of [0, 1, 2]) { const line = Float32Array.from({ length: n }, (_, i) => all[i * 3 + k]).sort(); most.min.setComponent(k, line[Math.floor(n * 0.01)]); most.max.setComponent(k, line[Math.ceil(n * 0.99) - 1]); }
+    const m = most.getSize(v);
+    if (Math.max(s.x, s.y, s.z) > 2.5 * Math.max(m.x, m.y, m.z, 1e-6)) { box.copy(most).expandByScalar(m.length() * 0.05); box.getSize(s); }
+  }
+  avatar.unit = world ? Math.min(60, Math.max(0.05, Math.max(s.x, s.y, s.z) / 1.6)) : 1; // brushes, stickers and patterns grow with the object
+  avatar.gap = Math.min(10, Math.max(0.3, avatar.unit));
+  if (!world) addGlances(avatar);
   avatar.parts = findParts(avatar);
   return Object.assign(avatar, findShapes(vrm));
 }

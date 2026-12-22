@@ -1,15 +1,17 @@
 // Attached objects and particles on screen.
 import * as THREE from 'three';
 import { newLoader } from './avatar.js';
-import { copiesOf, copyShape, readObject } from './objects.js';
+import { clone } from '../vendor/SkeletonUtils.js';
+import { roundsIn } from './export.js';
+import { copiesOf, copyShape, playsOwn, readObject } from './objects.js';
 import { toGeometry } from './live.js';
 import { motionAt } from './loop.js';
 import { placement } from './rig.js';
 import { swarmMaterial, swarmPose, swarmShape } from './particles.js';
 import { shrink, triangles } from './geometry.js';
 
-export async function loadModel(buffer) {
-  const model = readObject(buffer), gltf = await newLoader().parseAsync(buffer, ''), made = new Map();
+export async function loadModel(file) {
+  const model = await readObject(file), gltf = await newLoader().parseAsync(model.buffer, ''), made = new Map();
   model.materials = await Promise.all(model.prims.map(async p => {
     const m = p.material === undefined ? new THREE.MeshStandardMaterial() : await gltf.parser.getDependency('material', p.material), key = `${p.material}${!!p.attrs.COLOR_0}${!p.attrs.NORMAL}`;
     if (!made.has(key)) made.set(key, Object.assign(m.clone(), { vertexColors: !!p.attrs.COLOR_0, flatShading: !p.attrs.NORMAL }));
@@ -17,6 +19,18 @@ export async function loadModel(buffer) {
   }));
   model.triangles = triangles(model.prims);
   model.cuts = new Map();
+  model.buffer = null;
+  if (model.own) { // kept as it is, to be copied when it plays its own animation
+    const numbers = new Map(model.prims.map((p, k) => [`${p.raw.node}/${p.order}`, k]));
+    gltf.scene.traverse(o => {
+      if (!o.isMesh) return;
+      const a = gltf.parser.associations.get(o), node = a?.nodes ?? gltf.parser.associations.get(o.parent)?.nodes;
+      o.userData.prim = numbers.get(`${node}/${a?.primitives ?? 0}`); o.frustumCulled = false;
+      if (o.morphTargetInfluences) { o.geometry.morphAttributes = {}; delete o.morphTargetInfluences; delete o.morphTargetDictionary; }
+    });
+    gltf.animations[0].tracks = gltf.animations[0].tracks.filter(t => !t.name.endsWith('.morphTargetInfluences'));
+    Object.assign(model.own, { scene: gltf.scene, clip: gltf.animations[0] });
+  }
   return model;
 }
 export async function lighten(model, goal) { // fewer triangles, remembered per number
@@ -27,17 +41,28 @@ export const objectTriangles = (o, model) => (o.tris ? model.cuts.get(o.tris)?.r
 export class Props {
   constructor() { this.shown = new Map(); this.swarms = []; }
   clear() { for (const id of [...this.shown.keys()]) this.drop(id); this.showSwarms(null, []); }
-  drop(id) { for (const c of this.shown.get(id).copies) { c.holder.removeFromParent(); c.mover.children.forEach(m => m.geometry.dispose()); } this.shown.delete(id); }
+  drop(id) { for (const c of this.shown.get(id).copies) { c.holder.removeFromParent(); c.mover.children.forEach(m => m.geometry?.dispose()); } this.shown.delete(id); }
 
   sync(avatar, objects, models) {
     for (const id of [...this.shown.keys()]) if (!objects.some(o => o.id === id)) this.drop(id);
     for (const o of objects) {
-      const model = models.get(o.id), list = copiesOf(o, model), sign = JSON.stringify([o.wings, o.tris, o.wings === 'split' && o.q]);
+      const model = models.get(o.id), list = copiesOf(o, model), own = playsOwn(o, model), sign = JSON.stringify([o.wings, own, o.tris, o.wings === 'split' && o.q]);
       if (this.shown.get(o.id)?.sign !== sign) {
         if (this.shown.has(o.id)) this.drop(o.id);
         const copies = list.map(copy => {
           const holder = new THREE.Group(), mover = new THREE.Group();
           holder.add(mover); holder.userData.object = o.id;
+          if (own) {
+            const wrap = new THREE.Group(), scene = clone(model.own.scene), mixer = new THREE.AnimationMixer(scene);
+            scene.traverse(x => {
+              const index = x.isMesh && model.cuts.get(o.tris)?.[x.userData.prim];
+              if (index) { x.geometry = x.geometry.clone(); x.geometry.setIndex([...model.prims[x.userData.prim].raw.flip ? Uint32Array.from(index).reverse() : index]); x.geometry.clearGroups(); }
+            });
+            mixer.clipAction(model.own.clip).play();
+            scene.position.sub(model.own.centre);
+            wrap.add(scene); mover.add(wrap);
+            return { holder, mover, mixer };
+          }
           model.prims.forEach((prim, k) => {
             const data = copyShape({ ...copy, scale: 1, hinge: [0, 0, 0] }, prim, model.cuts.get(o.tris)?.[k]);
             if (!data) return;
@@ -82,9 +107,10 @@ export class Props {
       return { s, mesh };
     });
   }
-  animate(objects, t, loop, tall) {
+  animate(objects, t, loop, tall, beat, models) {
     for (const o of objects) for (const c of this.shown.get(o.id)?.copies ?? []) {
-      const m = motionAt(o, t, loop, c.copy);
+      const m = motionAt(o, t, loop, c.copy, beat), own = c.mixer && models.get(o.id).own;
+      if (own) c.mixer.setTime(t * roundsIn(loop, own.length) / loop * own.length % own.length);
       c.mover.position.fromArray(m.t).add(new THREE.Vector3(...c.copy.hinge)); c.mover.quaternion.fromArray(m.r); c.mover.scale.setScalar(m.s);
     }
     const matrix = new THREE.Matrix4(), p = new THREE.Vector3(), q = new THREE.Quaternion(), k = new THREE.Vector3();

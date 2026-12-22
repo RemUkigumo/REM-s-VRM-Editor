@@ -7,7 +7,7 @@ export function humanBones(json) { // bone name -> node index
   if (v1) return Object.fromEntries(Object.entries(v1.humanoid.humanBones).map(([k, v]) => [k, v.node]));
   return Object.fromEntries((v0?.humanoid.humanBones ?? []).map(b => [b.bone, b.node]));
 }
-export const isVrm0 = json => !json.extensions?.VRMC_vrm;
+export const isVrm0 = json => !!json.extensions?.VRM && !json.extensions.VRMC_vrm;
 // VRM 0.x files look the other way.
 export const frontOf = json => new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), isVrm0(json) ? Math.PI : 0);
 

@@ -10,8 +10,6 @@ export function readGlb(buffer) {
   if (buffer.byteLength < 20 || v.getUint32(0, true) !== 0x46546c67) throw new Error('It is not a real .vrm or .glb file.');
   const jsonLength = v.getUint32(12, true), binStart = 20 + jsonLength + 8;
   const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 20, jsonLength)));
-  const required = json.extensionsRequired ?? [];
-  if (required.some(e => /draco|meshopt/i.test(e))) throw new Error('It is compressed (Draco or Meshopt). Save it again without compression.');
   if (json.buffers?.some(b => b.uri)) throw new Error('Its data is in separate files. Save it as one .glb file.');
   const bin = binStart <= buffer.byteLength
     ? new Uint8Array(buffer, binStart, Math.min(v.getUint32(binStart - 8, true), buffer.byteLength - binStart))

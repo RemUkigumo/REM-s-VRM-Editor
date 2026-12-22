@@ -16,7 +16,11 @@ export function readLicence(json) {
     if (v1.creditNotation !== 'unnecessary') add('Credit', 'Name the maker');
     return { rows, link: link(v1.otherLicenseUrl) ?? link(v1.licenseUrl) };
   }
-  if (!v0) return { rows, link: null };
+  if (!v0) { // world objects; Sketchfab writes these down
+    const { extras = {}, copyright } = json.asset ?? {};
+    add('Name', extras.title); add('Made by', extras.author?.replace(/\s*\(http.*\)/, '')); add('Licence', extras.license?.replace(/\s*\(http.*\)/, ''), /ND|NC|Standard|Editorial/i.test(extras.license ?? '')); add('Copyright', copyright);
+    return { rows, link: link(extras.source) };
+  }
   add('Made by', v0.author);
   add('May be worn by', WHO[v0.allowedUserName], v0.allowedUserName !== 'Everyone');
   const strict = /Prohibited|ND/.test(v0.licenseName ?? '');

@@ -61,8 +61,9 @@ export class Viewer {
     return t;
   }
   resize() {
-    const { clientWidth: w, clientHeight: h } = this.canvas.parentElement;
+    const { clientWidth, clientHeight } = this.canvas.parentElement, [w, h] = this.fixed ?? [clientWidth, clientHeight]; // a film has its own size
     if (!w || !h) return;
+    this.renderer.setPixelRatio(this.fixed ? 1 : Math.min(devicePixelRatio, 2));
     this.renderer.setSize(w, h, false);
     this.composer.setPixelRatio(this.renderer.getPixelRatio());
     this.composer.setSize(w, h);
@@ -71,31 +72,37 @@ export class Viewer {
     if (this.shot) this.look(this.shot);
     this.draw(); // resizing empties the canvas
   }
-  show(vrm, meshes) {
-    this.vrm = vrm;
+  show({ vrm, entries, world, unit, box }) {
+    this.vrm = vrm; this.world = world;
     this.scene.add(vrm.scene);
     vrm.update(0);
     vrm.scene.updateMatrixWorld(true);
     this.box = new THREE.Box3();
-    for (const m of meshes) if (m.isSkinnedMesh) this.box.expandByObject(m, true); // things that float around it do not count
+    if (world) this.box.copy(box);
+    else for (const { mesh: m } of entries) if (m.isSkinnedMesh) this.box.expandByObject(m, true); // things that float around it do not count
     if (this.box.isEmpty()) this.box.setFromObject(vrm.scene, true);
     const head = vrm.humanoid.getNormalizedBoneNode('head');
     this.head = head ? head.getWorldPosition(new THREE.Vector3()) : new THREE.Vector3(0, this.box.max.y * 0.88, 0);
     this.floor.visible = true;
+    this.floor.scale.setScalar(world ? Math.max(0.1, unit) : 1); this.floor.position.y = world ? this.box.min.y : 0;
+    this.controls.minDistance = Math.min(0.2, 0.2 * unit); this.controls.maxDistance = 12 * Math.max(1, unit);
+    this.camera.near = Math.max(0.005, Math.min(0.5, 0.05 * unit)); this.camera.far = 100 * Math.max(1, unit); this.camera.updateProjectionMatrix();
   }
   remove(vrm) { this.handles.detach(); this.scene.remove(vrm.scene); this.vrm = null; }
   look(shot) {
     this.shot = shot;
     if (!this.box) return;
-    const size = this.box.getSize(new THREE.Vector3()), target = new THREE.Vector3(0, (this.box.min.y + this.box.max.y) / 2, 0), way = new THREE.Vector3(...SHOTS[shot] ?? SHOTS.front);
+    const size = this.box.getSize(new THREE.Vector3()), target = this.box.getCenter(new THREE.Vector3()), way = new THREE.Vector3(...SHOTS[shot] ?? SHOTS.front);
     let tall = size.y * 1.12, wide = Math.min(size.x, size.y) * 1.1, deep = 0;
+    if (this.world) { wide = (shot === 'left' ? size.z : size.x) * 1.12; deep = (shot === 'left' ? size.x : size.z) / 2; } else target.setX(0).setZ(0);
+    if (this.world && shot === 'face') shot = 'front';
     if (shot === 'face') {
       const top = this.box.max.y;
       tall = wide = Math.max((top - this.head.y) * 1.5, size.y * 0.16);
       target.set(this.head.x, this.head.y + (top - this.head.y) * 0.4, this.head.z);
       deep = Math.max(0.1, this.box.max.z - this.head.z);
     }
-    if (shot === 'top') { tall = Math.max(size.z, 1); deep = size.y / 2; }
+    if (shot === 'top') { tall = this.world ? size.z * 1.12 : Math.max(size.z, 1); deep = size.y / 2; }
     this.place(target, way, tall, wide, deep);
   }
   place(target, way, tall, wide, deep = 0) {
@@ -111,6 +118,7 @@ export class Viewer {
   }
   ray(x, y) {
     const r = this.canvas.getBoundingClientRect(), ray = new THREE.Raycaster();
+    this.camera.updateMatrixWorld();
     ray.setFromCamera(new THREE.Vector2((x - r.left) / r.width * 2 - 1, 1 - (y - r.top) / r.height * 2), this.camera);
     return ray;
   }
@@ -121,7 +129,9 @@ export class Viewer {
     return this.handles.axis !== null;
   }
   draw() {
+    this.before?.();
     this.controls.update();
     if (this.glow) this.composer.render(); else this.renderer.render(this.scene, this.camera);
+    this.after?.();
   }
 }

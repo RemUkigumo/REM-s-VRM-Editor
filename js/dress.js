@@ -116,14 +116,19 @@ function bake(image, { mask, cuts, colour, amount, flat, average, max }) {
 const linear = hex => new THREE.Color(hex).toArray();
 const mix = (a, b, t) => a + (b - a) * t;
 
+// A sticker keeps only the way its base is lit: every other picture is laid out for the base.
+function bare({ name, alphaCutoff, doubleSided, extensions: { VRMC_materials_mtoon: toon, KHR_materials_unlit: unlit } = {} }) {
+  return { name, doubleSided, alphaMode: 'MASK', alphaCutoff: 0.5, pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 1], baseColorTexture: { index: -1 }, metallicFactor: 0, roughnessFactor: 0.7 },
+    extensions: { ...toon && { VRMC_materials_mtoon: { specVersion: '1.0', shadeColorFactor: [0.85, 0.82, 0.88], shadingShiftFactor: toon.shadingShiftFactor ?? 0, shadingToonyFactor: toon.shadingToonyFactor ?? 0.9, giEqualizationFactor: toon.giEqualizationFactor ?? 0.9 } }, ...unlit && { KHR_materials_unlit: {} } } };
+}
 // Painted areas on top of glass or see-through looks need a hole in the part below.
 export const needsHole = look => !!look && (look.glass > 0 || look.effect?.type === 'fade');
 
 // def: the material from the file. look: what the visitor chose.
-// ctx: { loop, max, old, unlit, average, mask, cuts, image(i), texture(canvas, { alpha, clamp }) }
+// ctx: { loop, beat, max, old, unlit, average, mask, sticker, cuts, image(i), texture(canvas, { alpha, clamp }) }
 // Answers { def, anims: [{ path, type, times, at(t) }] }; paths are below the material.
 export function dress(source, look, ctx) {
-  const def = structuredClone(source), ext = def.extensions ??= {}, anims = [], { loop } = ctx, effect = look.effect, pattern = look.pattern;
+  const def = ctx.sticker ? bare(source) : structuredClone(source), ext = def.extensions ??= {}, anims = [], { loop } = ctx, effect = look.effect, pattern = look.pattern, follows = effect?.beat && ctx.beat;
   const pbr = def.pbrMetallicRoughness ??= {}, base = pbr.baseColorFactor ??= [1, 1, 1, 1];
   const lights = look.glow > 0 || pattern || effect?.type === 'glow';
   let toon = !!ext.VRMC_materials_mtoon, unlit = !!ext.KHR_materials_unlit;
@@ -160,7 +165,7 @@ export function dress(source, look, ctx) {
   }
 
   // Colour. A part without a picture takes the colour directly.
-  const cutting = ctx.mask || ctx.cuts.length, needsAlpha = cutting || (def.alphaMode ?? 'OPAQUE') !== 'OPAQUE';
+  const cutting = ctx.mask || ctx.cuts.length || ctx.sticker, needsAlpha = cutting || (def.alphaMode ?? 'OPAQUE') !== 'OPAQUE';
   if (look.amount && (look.flat && !needsAlpha || !pbr.baseColorTexture)) {
     linear(look.colour).forEach((c, k) => { base[k] = look.flat ? c * look.amount + base[k] * (1 - look.amount) : mix(base[k], c, look.amount); });
     if (look.flat) { delete pbr.baseColorTexture; if (toon) delete ext.VRMC_materials_mtoon.shadeMultiplyTexture; }
@@ -168,13 +173,13 @@ export function dress(source, look, ctx) {
   }
   if (cutting || look.amount && pbr.baseColorTexture) {
     const was = pbr.baseColorTexture, amount = pbr.baseColorTexture ? look.amount : 0;
-    const image = was && ctx.image(was.index);
+    const image = ctx.sticker?.canvas ?? (was && ctx.image(was.index));
     const index = ctx.texture(['bake', was?.index, look.colour, amount, look.flat, ctx.average, ctx.maskKey, ctx.max].join(),
-      () => bake(image, { mask: ctx.mask, cuts: ctx.cuts, colour: look.colour, amount, flat: look.flat, average: ctx.average, max: ctx.max }), { alpha: needsAlpha });
+      () => bake(image, { mask: ctx.mask, cuts: ctx.cuts, colour: look.colour, amount, flat: look.flat, average: ctx.average, max: ctx.max }), { alpha: needsAlpha, clamp: !!ctx.sticker });
     pbr.baseColorTexture = { ...was, index };
     if (amount) for (let k = 0; k < 3; k++) base[k] = mix(base[k], 1, amount);
     const shade = ext.VRMC_materials_mtoon;
-    if (shade && amount) { shade.shadeMultiplyTexture = structuredClone(pbr.baseColorTexture); }
+    if (shade && (amount || ctx.sticker)) { shade.shadeMultiplyTexture = structuredClone(pbr.baseColorTexture); }
     if (cutting && (def.alphaMode ?? 'OPAQUE') === 'OPAQUE') def.alphaMode = 'MASK';
     if (def.alphaMode === 'MASK') def.alphaCutoff ??= 0.5;
   }
@@ -209,9 +214,9 @@ export function dress(source, look, ctx) {
       anims.push({ path: '/pbrMetallicRoughness/baseColorFactor', type: 'VEC4', at: t => [from[0], from[1], from[2], from[3] * (1 - effect.strength * level(t))] });
     } else anims.push({ path: '/pbrMetallicRoughness/baseColorFactor', type: 'VEC4', at: t => [0, 1, 2].map(k => mix(from[k], to[k], effect.strength * level(t))).concat(from[3]) });
   }
-  function level(t) { return pulseAt(t, loop, cyclesFor(loop, effect.seconds)); }
+  function level(t) { return follows ? ctx.beat.at(effect.beat, t) : pulseAt(t, loop, cyclesFor(loop, effect.seconds)); }
   const beats = effect ? cyclesFor(loop, effect.seconds) * 16 : 1;
-  for (const a of anims) a.times ??= Array.from({ length: beats + 1 }, (_, i) => loop * i / beats);
+  for (const a of anims) a.times ??= follows ? ctx.beat.times(effect.beat) : Array.from({ length: beats + 1 }, (_, i) => loop * i / beats);
   if (!Object.keys(ext).length) delete def.extensions;
   return { def, anims };
 }

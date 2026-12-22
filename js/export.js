@@ -5,15 +5,17 @@ import * as THREE from 'three';
 import { GlbEditor } from './glb.js';
 import { WEIGHTS, faceKeys, motionAt, cyclesFor } from './loop.js';
 import { humanBones, placeIn, placement, restWorlds } from './rig.js';
-import { build, holesIn, isTouched, lookOf, moving, partOf, pieceMovers, split } from './plan.js';
-import { restPose, unpackMask, writeShape } from './geometry.js';
+import { build, holesIn, isOver, isTouched, lookOf, moving, partOf, pieceMovers, split } from './plan.js';
+import { evenOut } from './unpack.js';
+import { asFloats, cut, restPose, unpackMask, writeShape } from './geometry.js';
 import { dress } from './dress.js';
-import { copiesOf, copyShape } from './objects.js';
+import { copiesOf, copyShape, playsOwn } from './objects.js';
+import { pictureNow } from './sticker.js';
 import { keysPerSecond, swarmMaterial, swarmPose, swarmShape } from './particles.js';
 import { hairIsSet, writeHair } from './hair.js';
 
 // live: what is on screen (its measurements are reused). models: object id -> readObject() result. music: { bytes, mime, name, volume, range }
-export async function exportAvatar({ avatar, live, doc, files, models, music, shapes, tall }) {
+export async function exportAvatar({ avatar, live, doc, files, models, music, shapes, tall, beat }) {
   const { loop } = doc, g = new GlbEditor(avatar.source), { json } = g;
   const worlds = restWorlds(json), bones = humanBones(json);
   json.animations = json.animations?.length ? json.animations : [{ name: 'Loop', samplers: [], channels: [] }];
@@ -32,22 +34,22 @@ export async function exportAvatar({ avatar, live, doc, files, models, music, sh
   const addNode = (parent, node) => { const i = json.nodes.push(node) - 1; (json.nodes[parent].children ??= []).push(i); return i; };
   const newJoint = (parent, node, world) => { const i = addNode(parent, node); joints.push({ i, world }); return i; };
   const motionKeys = (node, o, side) => {
-    const n = cyclesFor(loop, o.seconds) * 16, times = Array.from({ length: n + 1 }, (_, i) => loop * i / n), poses = times.map(t => motionAt(o, t, loop, side));
+    const n = cyclesFor(loop, o.seconds) * 16, times = o.beat && beat ? beat.times(o.beat) : Array.from({ length: n + 1 }, (_, i) => loop * i / n), poses = times.map(t => motionAt(o, t, loop, side, beat));
     if (o.motion === 'float') key(times, poses.flatMap(p => p.t), 'VEC3', { node, path: 'translation' });
     else if (o.motion === 'pulse') key(times, poses.flatMap(p => [p.s, p.s, p.s]), 'VEC3', { node, path: 'scale' });
     else if (o.motion !== 'still') key(times, poses.flatMap(p => p.r), 'VEC4', { node, path: 'rotation' });
   };
-  const kit = { g, json, clip, joints, waiting, key, pointerKey, addNode, newJoint, motionKeys, worlds, bones, loop };
+  const kit = { g, json, clip, joints, waiting, key, pointerKey, addNode, newJoint, motionKeys, worlds, bones, loop, beat };
 
   addShapes(kit, avatar, live, doc, files);
   if (doc.events.length) addFace(g, clip, key, faceKeys(doc.events, doc.face, loop), shapes, doc.face);
   for (const o of doc.objects) addObject(kit, o, models.get(o.id));
   if (doc.swarms.length) addSwarms(kit, doc.swarms, tall);
-  if (music) addMusic(g, music, bones.hips ?? 0);
+  if (music) addMusic(g, music, bones.hips ?? json.scenes?.[json.scene ?? 0]?.nodes[0] ?? 0);
   if (hairIsSet(doc.hair)) writeHair(g, avatar, doc.hair);
   await Promise.all(waiting);
 
-  if (clip.channels.length) keepAlive(json, clip, worlds, bones, loop, key, newJoint);
+  if (clip.channels.length) avatar.world || keepAlive(json, clip, worlds, bones, loop, key, newJoint);
   else json.animations.shift();
   if (!json.animations.length) delete json.animations;
   registerJoints(g, joints);
@@ -73,19 +75,19 @@ function addShapes(kit, avatar, live, doc, files) {
   const materialFor = (target, mi, meshes) => {
     const id = `${target}|${mi}`;
     if (used.has(id)) return used.get(id);
-    const paint = doc.picks.find(k => k.id === target && k.kind === 'paint'), own = target === partOf(avatar, meshes.m, meshes.p);
+    const paint = doc.picks.find(k => k.id === target && isOver(k)), own = target === partOf(avatar, meshes.m, meshes.p);
     let out = mi;
     if (paint || isTouched(doc, target)) {
-      const look = lookOf(doc, target) ?? { shade: 'original', amount: 0, glow: 0 }, holes = holesIn(doc, target);
-      const ctx = { loop, max: 2048, old: avatar.old, unlit: avatar.unlit, average: live.brightness({ material: mi, meshes: live.targets.get(target) ?? [] }),
-        mask: paint && unpackMask(files.get(paint.mask)), cuts: holes.map(h => unpackMask(files.get(h.mask))), maskKey: [paint?.mask, ...holes.map(h => h.mask)].join(),
+      const look = lookOf(doc, target) ?? { shade: 'original', amount: 0, glow: 0 }, holes = holesIn(doc, target), sticker = paint?.kind === 'sticker' && pictureNow(files.get(paint.picture), paint.cutout);
+      const ctx = { loop, beat: kit.beat, sticker, max: 2048, old: avatar.old, unlit: avatar.unlit, average: sticker ? sticker.average : live.brightness({ material: mi, meshes: live.targets.get(target) ?? [] }),
+        mask: paint?.mask && unpackMask(files.get(paint.mask)), cuts: holes.map(h => unpackMask(files.get(h.mask))), maskKey: [paint?.mask ?? [paint?.picture, paint?.cutout], ...holes.map(h => h.mask)].join(),
         image: i => avatar.images[i], texture: (key, make, o) => addPicture(kit, key, make, o) };
       const image = avatar.images[avatar.defs[mi]?.pbrMetallicRoughness?.baseColorTexture?.index];
       ctx.max = Math.min(4096, Math.max(2048, image?.width ?? 0));
       const { def, anims } = dress(avatar.defs[mi], look, ctx);
       if (own && !pieceKeepsOriginal(doc, target)) json.materials[mi] = def; else out = json.materials.push(def) - 1;
-      if (out !== mi) def.name = `${def.name || 'Part'} (${paint ? 'painted' : 'piece'} ${target})`;
-      if (avatar.old) oldMaterial(kit, avatar, def, mi, out);
+      if (out !== mi) def.name = `${def.name || 'Part'} (${paint?.kind ?? 'piece'} ${target})`;
+      if (avatar.old) oldMaterial(kit, avatar, def, mi, out, sticker);
       for (const a of anims) kit.pointerKey(a.times, a.times.flatMap(a.at), a.type, `/materials/${out}${a.path}`);
     }
     used.set(id, out);
@@ -155,7 +157,7 @@ function addPicture({ g, json, waiting }, key, make, { alpha, clamp } = {}) {
 }
 
 // VRM 0.x keeps its toon settings in a list of its own, one per material.
-function oldMaterial({ json }, avatar, def, from, to) {
+function oldMaterial({ json }, avatar, def, from, to, bare) {
   const list = json.extensions.VRM.materialProperties ??= [], toon = def.extensions?.VRMC_materials_mtoon;
   const was = structuredClone(avatar.json.extensions.VRM.materialProperties?.[from] ?? {});
   const blank = { name: def.name, shader: 'VRM_USE_GLTFSHADER', renderQueue: 2000, floatProperties: {}, vectorProperties: {}, textureProperties: {}, keywordMap: {}, tagMap: {} };
@@ -169,6 +171,12 @@ function oldMaterial({ json }, avatar, def, from, to) {
       _OutlineWidth: 0, _OutlineScaledMaxDistance: 1, _OutlineLightingMix: 1, _DebugMode: 0, _OutlineWidthMode: 0, _OutlineColorMode: 0, _CullMode: def.doubleSided ? 0 : 2, _OutlineCullMode: 1, _MToonVersion: 38 },
     vectorProperties: { _EmissionColor: [0, 0, 0, 1], _OutlineColor: [0, 0, 0, 1], _RimColor: [0, 0, 0, 1] } };
   next.name = def.name;
+  if (bare) { // a sticker: nothing of the base's other pictures, and no outline
+    next.textureProperties = {};
+    next.keywordMap = {};
+    Object.assign(next.floatProperties, { _OutlineWidthMode: 0, _OutlineWidth: 0 });
+    for (const [k, v] of Object.entries(next.vectorProperties ?? {})) if (/Tex|Map/.test(k) && v.length === 4) next.vectorProperties[k] = [0, 0, 1, 1];
+  }
   next.vectorProperties._Color = four(pbr.baseColorFactor, pbr.baseColorFactor[3]);
   if (toon.shadeColorFactor) next.vectorProperties._ShadeColor = four(toon.shadeColorFactor);
   const set = (k, t) => { if (t) next.textureProperties[k] = t.index; else delete next.textureProperties[k]; };
@@ -186,28 +194,34 @@ function oldMaterial({ json }, avatar, def, from, to) {
 function repeatClip(g, clip, loop) {
   const { accessors } = g.json;
   if (!clip.samplers.length) return;
-  const length = clipLength(g.json), times = Math.round(loop / length);
-  if (times <= 1) return;
+  const length = clipLength(g.json), times = roundsIn(loop, length);
+  if (times === 1 && Math.abs(loop - length) < 0.002) return;
   clip.samplers = clip.samplers.map(s => {
-    const input = g.read(s.input), output = g.read(s.output), out = accessors[s.output];
-    const step = output.length / input.length, cubic = s.interpolation === 'CUBICSPLINE';
-    const T = [], V = [];
-    const push = (t, i, still) => {
-      T.push(T.length && t <= T.at(-1) ? T.at(-1) + 0.001 : t);
-      const part = output.slice(i * step, (i + 1) * step);
-      if (still && cubic) { part.fill(0, 0, step / 3); part.fill(0, step * 2 / 3); }
-      V.push(part);
-    };
-    const last = input.length - 1;
-    for (let k = 0; k < times; k++) {
-      if (input[0] > 0.002) push(k * length, 0, true);
-      input.forEach((t, i) => push(k * length + t, i));
-      if (input[last] < length - 0.002) push((k + 1) * length - 0.001, last, true);
-    }
-    const values = new output.constructor(V.length * step);
-    V.forEach((v, i) => values.set(v, i * step));
-    return { ...s, input: g.accessor(Float32Array.from(T), 'SCALAR'), output: g.accessor(values, out.type, out.normalized ? { normalized: true } : {}) };
+    const out = accessors[s.output], r = repeated(g.read(s.input), g.read(s.output), s.interpolation === 'CUBICSPLINE', length, times, loop);
+    return { ...s, input: g.accessor(r.input, 'SCALAR'), output: g.accessor(r.output, out.type, out.normalized ? { normalized: true } : {}) };
   });
+}
+// How often a clip fits into the loop. It then runs a little faster or slower, so that both end together.
+export const roundsIn = (loop, length) => Math.max(1, Math.round(loop / length));
+function repeated(input, output, cubic, length, times, loop) {
+  const step = output.length / input.length, speed = loop / (times * length);
+  const T = [], V = [];
+  const push = (t, i, still) => {
+    T.push(T.length && t <= T.at(-1) ? T.at(-1) + 0.001 : t);
+    const part = output.slice(i * step, (i + 1) * step);
+    if (still && cubic) { part.fill(0, 0, step / 3); part.fill(0, step * 2 / 3); }
+    V.push(part);
+  };
+  const last = input.length - 1;
+  if (cubic && speed !== 1) output = output.map((v, i) => { const part = Math.floor(i % step / (step / 3)); return part === 1 ? v : v / speed; }); // slopes
+  for (let k = 0; k < times; k++) {
+    if (input[0] > 0.002) push(k * length, 0, true);
+    input.forEach((t, i) => push(k * length + t, i));
+    if (input[last] < length - 0.002) push((k + 1) * length - 0.001, last, true);
+  }
+  const values = new output.constructor(V.length * step);
+  V.forEach((v, i) => values.set(v, i * step));
+  return { input: Float32Array.from(T, t => t * speed), output: values };
 }
 export function clipLength(json) {
   const clip = json.animations?.[0];
@@ -300,6 +314,7 @@ function addObject(kit, o, model) {
   const must = (src.extensionsRequired ?? []).filter(e => e.startsWith('EXT_texture_'));
   if (must.length) json.extensionsRequired = [...new Set([...json.extensionsRequired ?? [], ...must])];
 
+  if (playsOwn(o, model)) return addPlaying(kit, o, model, start.materials);
   copiesOf(o, model).forEach((copy, i) => {
     const { place, hinge } = copy, bone = bones[place.bone] ?? bones[o.bone], p = placement(json, worlds, { [place.bone]: bone }, place);
     const primitives = model.prims.map((prim, k) => [prim, copyShape(copy, prim, model.cuts?.get(o.tris)?.[k])]).filter(([, d]) => d).map(([prim, d]) => ({ ...writeShape(g, d), material: (prim.material ?? 0) + start.materials }));
@@ -309,6 +324,48 @@ function addObject(kit, o, model) {
     addNode(mover, { name: `${name}_Shape`, mesh: json.meshes.push({ name, primitives }) - 1 });
     motionKeys(mover, o, copy);
   });
+}
+// An object that brings its own bones and animation. All its moving nodes become joints of the avatar.
+function addPlaying(kit, o, model, firstMaterial) {
+  const { g, json, clip, joints, worlds, bones, newJoint, addNode, motionKeys, key, loop } = kit, { own } = model, [copy] = copiesOf(o, model), bone = bones[o.bone];
+  const p = placement(json, worlds, bones, copy.place), name = `Object_${o.id}`, holder = addNode(bone, { name, translation: p.t.toArray(), rotation: p.r.toArray(), scale: p.s.toArray() });
+  const mover = newJoint(holder, { name: `${name}_Move`, translation: copy.hinge }, p.world.clone().multiply(new THREE.Matrix4().makeTranslation(...copy.hinge)));
+  motionKeys(mover, o, copy);
+  const middle = own.centre.clone().multiplyScalar(-copy.scale).sub(new THREE.Vector3(...copy.hinge));
+  const wrap = addNode(mover, { name: `${name}_Own`, translation: middle.toArray(), scale: [copy.scale, copy.scale, copy.scale] });
+  const base = p.world.clone().multiply(new THREE.Matrix4().makeTranslation(...copy.hinge)).multiply(new THREE.Matrix4().compose(middle, new THREE.Quaternion(), new THREE.Vector3().setScalar(copy.scale)));
+  const at = new Map(), slot = new Map(); // its node -> our node, its node -> joint number
+  const copyNode = (i, parent) => {
+    const { translation, rotation, scale, matrix } = own.json.nodes[i], node = { name: `${name}_${i}`, ...translation && { translation }, ...rotation && { rotation }, ...scale && { scale } };
+    if (matrix) { const t = new THREE.Vector3(), r = new THREE.Quaternion(), s = new THREE.Vector3(); new THREE.Matrix4().fromArray(matrix).decompose(t, r, s); Object.assign(node, { translation: t.toArray(), rotation: r.toArray(), scale: s.toArray() }); }
+    if (own.joints.has(i)) {
+      const inverse = own.joints.get(i);
+      slot.set(i, joints.length);
+      at.set(i, newJoint(parent, node, base.clone().multiply(own.worlds[i])));
+      if (inverse) joints.at(-1).inverse = inverse;
+    } else at.set(i, addNode(parent, node));
+    for (const c of own.json.nodes[i].children ?? []) copyNode(c, at.get(i));
+  };
+  for (const r of own.roots) copyNode(r, wrap);
+  const skin = json.skins[0], first = skin.joints.length;
+  model.prims.forEach((prim, k) => {
+    const { raw } = prim, faces = model.cuts?.get(o.tris)?.[k] ?? prim.index, index = raw.flip ? Uint32Array.from(faces).reverse() : faces;
+    if (!index.length) return;
+    const data = cut({ ...raw, targets: [] }, index);
+    if (raw.skin) {
+      const w = evenOut(Float32Array.from(asFloats(data.attrs.WEIGHTS_0)));
+      data.attrs.WEIGHTS_0 = { a: w, n: 4, type: 'VEC4' };
+      data.attrs.JOINTS_0 = { a: Uint16Array.from(data.attrs.JOINTS_0.a, (j, i) => w[i] ? first + slot.get(raw.skin[j]) : 0), n: 4, type: 'VEC4' };
+    }
+    const mesh = json.meshes.push({ name: `${name}_${k}`, primitives: [{ ...writeShape(g, data), material: (prim.material ?? 0) + firstMaterial }] }) - 1;
+    if (raw.skin) addNode(bone, { name: `${name}_Skin_${k}`, mesh, skin: 0 }); else addNode(at.get(raw.node), { name: `${name}_Shape_${k}`, mesh });
+  });
+  const times = roundsIn(loop, own.length);
+  for (const c of own.channels) {
+    const r = repeated(c.input, c.output, c.interpolation === 'CUBICSPLINE', own.length, times, loop);
+    key(r.input, r.output, c.type, { node: at.get(c.node), path: c.path });
+    clip.samplers.at(-1).interpolation = c.interpolation ?? 'LINEAR';
+  }
 }
 // VRM 0.x files list every material a second time.
 function plainMaterial(json, name) {
@@ -340,7 +397,7 @@ function addSwarms({ g, json, worlds, loop, key, addNode, newJoint }, swarms, ta
 function addMusic(g, music, node) {
   const { json } = g, NAME = 'KHR_audio_emitter';
   for (const n of json.nodes) if (n.extensions?.[NAME]) { delete n.extensions[NAME]; if (!Object.keys(n.extensions).length) delete n.extensions; }
-  json.extensions[NAME] = {
+  (json.extensions ??= {})[NAME] = {
     audio: [{ bufferView: g.view(music.bytes), mimeType: music.mime, name: music.name }],
     sources: [{ audio: 0, gain: 1, loop: true, autoplay: true, autoPlay: true }],
     emitters: [{ type: 'positional', gain: music.volume, sources: [0], positional: {
@@ -382,7 +439,7 @@ function keepAlive(json, clip, worlds, bones, loop, key, newJoint) {
 }
 function registerJoints(g, joints) {
   if (!joints.length) return;
-  const inverse = joints.flatMap(j => j.world.clone().invert().toArray());
+  const inverse = joints.flatMap(j => j.inverse ?? j.world.clone().invert().toArray());
   for (const skin of g.json.skins ?? []) {
     const before = skin.inverseBindMatrices === undefined
       ? skin.joints.flatMap(() => new THREE.Matrix4().toArray()) : [...g.read(skin.inverseBindMatrices)];

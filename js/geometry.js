@@ -47,7 +47,7 @@ const UNIT = new Map([[Int8Array, 127], [Uint8Array, 255], [Int16Array, 32767], 
 export function asFloats({ a, normalized }) {
   if (a instanceof Float32Array) return a;
   const unit = normalized ? UNIT.get(a.constructor) : 1;
-  return Float32Array.from(a, v => Math.max(-1, v / unit));
+  return Float32Array.from(a, v => normalized ? Math.max(-1, v / unit) : v);
 }
 
 /* ---------- loose pieces ---------- */
@@ -131,6 +131,22 @@ export function uvAround(avatar, m, data, index, tile) {
   }
   return { at: uv, variant };
 }
+// For things without a body: lays the pattern on every side from the direction it faces.
+export function uvSides(avatar, m, data, index, tile) {
+  const { at } = restPose(avatar, m, data), uv = new Float32Array(index.length * 2), variant = new Uint8Array(index.length);
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  for (let i = 0; i < index.length; i += 3) {
+    a.fromArray(at, index[i] * 3); b.fromArray(at, index[i + 1] * 3).sub(a); c.fromArray(at, index[i + 2] * 3).sub(a);
+    const n = b.cross(c), [x, y, z] = n.toArray().map(Math.abs), way = y > x && y > z ? 1 : x > z ? 0 : 2, sign = n.getComponent(way) < 0 ? -1 : 1;
+    for (let k = 0; k < 3; k++) {
+      const v = index[i + k] * 3;
+      uv[(i + k) * 2] = (way === 0 ? -at[v + 2] * sign : way === 1 ? at[v] : at[v] * sign) / tile;
+      uv[(i + k) * 2 + 1] = (way === 1 ? at[v + 2] * sign : -at[v + 1]) / tile;
+      variant[i + k] = way * 2 + (sign > 0 ? 1 : 0);
+    }
+  }
+  return { at: uv, variant };
+}
 // Lays one picture on from the front. Things that exist left and right (eyes) get one each.
 export function uvFront(avatar, m, data, index) {
   const { at } = restPose(avatar, m, data), own = piecesOf(data), reach = new Map(), box = Array.from({ length: 3 }, () => [9, -9, 9, -9]);
@@ -148,6 +164,52 @@ export function uvFront(avatar, m, data, index) {
     variant[i] = s;
   });
   return { at: uv, variant };
+}
+
+/* ---------- stickers ---------- */
+// A sticker lies flat in front of the surface and is pressed straight onto it.
+// k: { at, normal, size (longest side), ratio (width / height), turn (degrees), flip, all (every part below it) }
+function stickerFrame({ at, normal, size, ratio, turn = 0, flip, all }) {
+  const n = new THREE.Vector3(...normal).normalize(), up = new THREE.Vector3(0, 1, 0);
+  if (Math.abs(n.y) > 0.95) up.set(0, 0, -Math.sign(n.y));
+  up.addScaledVector(n, -up.dot(n)).normalize().applyAxisAngle(n, -turn * Math.PI / 180);
+  const right = up.clone().cross(n);
+  if (flip) right.negate();
+  const w = ratio >= 1 ? size : size * ratio, h = ratio >= 1 ? size / ratio : size;
+  return { o: new THREE.Vector3(...at), n, x: right.divideScalar(w), y: up.divideScalar(-h), deep: size * (all ? 0.22 : 0.5) };
+}
+// The triangles below it. Sides that look away stay clean.
+export function stickerFaces(avatar, m, data, index, k) {
+  const { at } = restPose(avatar, m, data), f = stickerFrame(k), out = [], p = [0, 1, 2].map(() => new THREE.Vector3()), a = new THREE.Vector3(), b = new THREE.Vector3();
+  const outside = d => Math.min(...d) > 0.5 || Math.max(...d) < -0.5;
+  // A big triangle can reach under the picture far behind it, so only the piece inside the picture counts.
+  const inside = shape => {
+    for (const axis of [0, 1]) for (const side of [1, -1]) shape = shape.flatMap((v, j) => {
+      const w = shape[(j + 1) % shape.length], dv = 0.5 - v[axis] * side, dw = 0.5 - w[axis] * side, cut = v.map((s, c) => s + (w[c] - s) * dv / (dv - dw));
+      return [...dv >= 0 ? [v] : [], ...dv >= 0 !== dw >= 0 ? [cut] : []];
+    });
+    return shape.length > 0 && !outside(shape.map(v => v[2]));
+  };
+  for (let i = 0; i < index.length; i += 3) {
+    p.forEach((v, j) => v.fromArray(at, index[i + j] * 3).sub(f.o));
+    if (outside(p.map(v => v.dot(f.x))) || outside(p.map(v => v.dot(f.y))) || outside(p.map(v => v.dot(f.n) / f.deep / 2))) continue;
+    a.subVectors(p[1], p[0]).cross(b.subVectors(p[2], p[0]));
+    if (a.dot(f.n) > a.length() * 0.12 && inside(p.map(v => [v.dot(f.x), v.dot(f.y), v.dot(f.n) / f.deep / 2]))) out.push(index[i], index[i + 1], index[i + 2]);
+  }
+  return Uint32Array.from(out);
+}
+export function stickerUv(avatar, m, data, from, k) {
+  const { at } = restPose(avatar, m, data), f = stickerFrame(k), v = new THREE.Vector3(), a = new Float32Array(from.length * 2);
+  from.forEach((s, i) => { v.fromArray(at, s * 3).sub(f.o); a[i * 2] = v.dot(f.x) + 0.5; a[i * 2 + 1] = v.dot(f.y) + 0.5; });
+  return { a, n: 2, type: 'VEC2' };
+}
+// How many metres one step inside the file is; parts of bigger objects are often saved in centimetres.
+export function metresPer(avatar, m, data) {
+  if (data.metres) return data.metres;
+  const { at } = restPose(avatar, m, data), p = data.attrs.POSITION.a, far = (q, a, b) => Math.hypot(q[a] - q[b], q[a + 1] - q[b + 1], q[a + 2] - q[b + 2]);
+  let real = 0, file = 0;
+  for (let i = 0; i + 1 < data.index.length && i < 900; i += 3) { const a = data.index[i] * 3, b = data.index[i + 1] * 3; real += far(at, a, b); file += far(p, a, b); }
+  return data.metres = file ? real / file || 1 : 1;
 }
 
 /* ---------- painted areas ---------- */

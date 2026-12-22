@@ -2,8 +2,9 @@
 //   part:  id is the material name
 //   piece: { id, kind: 'piece', on, seeds: [[mesh, primitive, vertex]], motion… }
 //   paint: { id, kind: 'paint', on, mask }   `on` is the part or piece it lies on
+//   sticker: { id, kind: 'sticker', on, picture, at, normal, size, … }
 import * as THREE from 'three';
-import { readPrim, piecesOf, maskFaces, cut, uvAround, uvFront, restPose, unpackMask, asFloats } from './geometry.js';
+import { readPrim, piecesOf, maskFaces, cut, uvAround, uvFront, uvSides, restPose, unpackMask, asFloats, stickerFaces, stickerUv, metresPer } from './geometry.js';
 import { isPlain, needsHole } from './dress.js';
 import { placeIn } from './rig.js';
 
@@ -29,12 +30,13 @@ export function pictureUv(avatar, m, p) {
   return data.picture = uv;
 }
 
+export const isOver = pick => pick?.kind === 'paint' || pick?.kind === 'sticker'; // lies on top of something
 export const inPiece = (data, seeds) => { const own = piecesOf(data), want = new Set(seeds.map(s => own[s[2]])); return v => want.has(own[v]); };
 
 // Splits one primitive. Answers null when nothing about its shape changes.
 export function split(avatar, doc, files, m, p) {
   const data = primData(avatar, m, p), part = partOf(avatar, m, p), short = avatar.shorter?.get(`${m}/${p}`);
-  const picks = doc.picks.filter(k => k.part === part);
+  const picks = doc.picks.filter(k => k.part === part || k.all); // a sticker can cover several parts
   let rest = short ?? data.index;
   const out = [];
   for (const k of picks.filter(k => k.kind === 'piece')) {
@@ -47,11 +49,12 @@ export function split(avatar, doc, files, m, p) {
     rest = Uint32Array.from(b);
   }
   if (rest.length) out.unshift({ target: part, index: rest });
-  for (const [n, k] of picks.filter(k => k.kind === 'paint' && files.get(k.mask)?.length).entries()) { // newer areas lie on top
-    const below = out.find(o => o.target === k.on);
-    if (!below) continue;
-    const faces = maskFaces(pictureUv(avatar, m, p), below.index, unpackMask(files.get(k.mask)));
-    if (faces.length) out.push({ target: k.id, index: faces, pick: below.pick, offset: 0.0008 + n * 0.0004 });
+  for (const [n, k] of picks.filter(k => k.kind === 'sticker' || k.kind === 'paint' && files.get(k.mask)?.length).entries()) { // newer areas lie on top
+    const sticker = k.kind === 'sticker' && k;
+    for (const below of out.filter(o => !o.offset && (k.all || o.target === k.on))) {
+      const faces = sticker ? stickerFaces(avatar, m, data, below.index, k) : maskFaces(pictureUv(avatar, m, p), below.index, unpackMask(files.get(k.mask)));
+      if (faces.length) out.push({ target: k.id, index: faces, pick: below.pick, sticker, offset: (0.0008 + n * 0.0004) * avatar.gap });
+    }
   }
   const shaped = out.map(o => ({ ...o, pattern: lookOf(doc, o.target)?.pattern }));
   return out.length === 1 && !short && !shaped[0].pattern && !moving(shaped[0].pick) ? null : shaped;
@@ -61,8 +64,13 @@ export const moving = pick => pick?.kind === 'piece' && pick.motion !== 'still';
 // The triangles of one split item, ready to draw or write.
 export function build(avatar, m, p, item, extraTarget) {
   const data = primData(avatar, m, p), { pattern } = item;
-  const uv = pattern && (pattern.kind === 'spiral' ? uvFront(avatar, m, data, item.index) : uvAround(avatar, m, data, item.index, pattern.size));
-  return cut(data, item.index, { uv, offset: item.offset, extraTarget });
+  const uv = pattern && (pattern.kind === 'spiral' ? uvFront(avatar, m, data, item.index) : (avatar.world ? uvSides : uvAround)(avatar, m, data, item.index, pattern.size));
+  const out = cut(data, item.index, { uv, offset: item.offset && item.offset / metresPer(avatar, m, data), extraTarget });
+  if (item.sticker) {
+    for (const k of Object.keys(out.attrs)) if (/^(TEXCOORD|COLOR|TANGENT)/.test(k) && !(uv && k === 'TEXCOORD_1')) delete out.attrs[k];
+    out.attrs.TEXCOORD_0 = stickerUv(avatar, m, data, out.from, item.sticker);
+  }
+  return out;
 }
 
 // The joints of a moving piece. A flapping piece moves its left and right half apart.

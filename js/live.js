@@ -1,10 +1,11 @@
 // Keeps the avatar on screen in step with the document: split parts, looks, moving pieces, patterns.
 import * as THREE from 'three';
-import { split, build, pieceMovers, lookOf, moving, holesIn, isTouched, pictureOf, pictureUv, primData } from './plan.js';
+import { split, build, pieceMovers, lookOf, moving, isOver, holesIn, isTouched, pictureOf, pictureUv, primData } from './plan.js';
 import { dress } from './dress.js';
 import { restPose, unpackMask, MASK } from './geometry.js';
 import { frontOf } from './rig.js';
 import { motionAt } from './loop.js';
+import { pictureNow, readPicture } from './sticker.js';
 
 const NAMES = { POSITION: 'position', NORMAL: 'normal', TANGENT: 'tangent', TEXCOORD_0: 'uv', TEXCOORD_1: 'uv1', TEXCOORD_2: 'uv2', TEXCOORD_3: 'uv3', COLOR_0: 'color', JOINTS_0: 'skinIndex', WEIGHTS_0: 'skinWeight' };
 export function toGeometry(data) {
@@ -32,6 +33,7 @@ export class Live {
   }
   async apply(doc) {
     const { avatar } = this, wanted = new Map(); // look key -> [three meshes]
+    await Promise.all(doc.picks.filter(k => k.kind === 'sticker').map(k => readPicture(this.files.get(k.picture), k.cutout)));
     this.syncMovers(doc);
     for (const entry of avatar.entries) {
       const items = split(avatar, doc, this.files, entry.m, entry.p), key = `${entry.m}/${entry.p}`;
@@ -54,9 +56,9 @@ export class Live {
     this.doc = doc;
     const anims = [];
     for (const [id, w] of wanted) {
-      const paint = doc.picks.find(k => k.id === w.target && k.kind === 'paint'), holes = holesIn(doc, w.target);
+      const paint = doc.picks.find(k => k.id === w.target && isOver(k)), holes = holesIn(doc, w.target);
       const look = lookOf(doc, w.target) ?? { shade: 'original', amount: 0, glow: 0 };
-      const sign = isTouched(doc, w.target) || paint ? JSON.stringify([look, paint?.mask, holes.map(h => h.mask), doc.loop]) : '';
+      const sign = isTouched(doc, w.target) || paint ? JSON.stringify([look, paint?.mask ?? [paint?.picture, paint?.cutout], holes.map(h => h.mask), doc.loop, look.effect?.beat && this.beat && doc.music.file]) : '';
       let ready = this.looks.get(id);
       if (ready?.sign !== sign) {
         const old = ready;
@@ -80,11 +82,12 @@ export class Live {
     this.anims = anims;
     this.onchange?.();
   }
-  seedsOf(doc, id) { const k = doc.picks.find(k => k.id === id); return k && (k.seeds ?? k.mask); }
+  seedsOf(doc, id) { const k = doc.picks.find(k => k.id === id); return k && (k.kind === 'sticker' ? [k.at, k.normal, k.size, k.turn, k.flip, k.all] : k.seeds ?? k.mask); }
   context(doc, w, paint, holes) {
     const { avatar } = this;
-    return { loop: doc.loop, max: 1024, old: avatar.old, unlit: avatar.unlit, average: this.brightness(w),
-      mask: paint && unpackMask(this.files.get(paint.mask)), cuts: holes.map(h => unpackMask(this.files.get(h.mask))), maskKey: [paint?.mask, ...holes.map(h => h.mask)].join(),
+    const sticker = paint?.kind === 'sticker' && pictureNow(this.files.get(paint.picture), paint.cutout);
+    return { loop: doc.loop, beat: this.beat, max: 1024, old: avatar.old, unlit: avatar.unlit, average: sticker ? sticker.average : this.brightness(w), sticker,
+      mask: paint?.mask && unpackMask(this.files.get(paint.mask)), cuts: holes.map(h => unpackMask(this.files.get(h.mask))), maskKey: [paint?.mask ?? [paint?.picture, paint?.cutout], ...holes.map(h => h.mask)].join(),
       image: i => avatar.images[i],
       texture: (key, make, { alpha, clamp } = {}) => {
         if (!this.pictures.has(key)) {
@@ -103,6 +106,7 @@ export class Live {
     m.vertexColors = !!mesh.geometry.attributes.color;
     m.flatShading = !mesh.geometry.attributes.normal;
     if (m.emissiveMap) m.emissiveMap.needsUpdate = true;
+    m.update?.(0); // toon materials pass on their see-through limit only here
     if (m.normalScale && !mesh.geometry.attributes.tangent) m.normalScale.y = -Math.abs(m.normalScale.y);
     return m;
   }
@@ -186,7 +190,7 @@ export class Live {
       else if (a.path.endsWith('rotation')) m.emissiveMap.rotation = v[0];
     }
     for (const { pick, list, nodes } of this.movers.values()) list.forEach((x, i) => {
-      const m = motionAt(pick, t, loop, x), n = nodes[i].mover;
+      const m = motionAt(pick, t, loop, x, this.beat), n = nodes[i].mover;
       n.position.fromArray(m.t); n.quaternion.fromArray(m.r); n.scale.setScalar(m.s);
     });
     for (const mark of [...this.marks]) if (mark.until) {
@@ -265,11 +269,13 @@ export class Live {
   isSolidAt(s, a, b, c, u, w) {
     const mat = [s.mesh.material].flat()[0];
     if (!s.uv || !(mat.alphaTest > 0 || mat.transparent) || !mat.map?.image) return true;
-    const i = this.avatar.images.indexOf(mat.map.image), small = this.avatar.small?.[i];
+    const drawn = mat.map.image.getContext?.('2d', { willReadFrequently: true }); // painted areas and stickers
+    const i = drawn ? -1 : this.avatar.images.indexOf(mat.map.image), small = this.avatar.small?.[i];
     if (i >= 0 && !small) this.brightness({ material: this.avatar.entries.find(e => e.m === s.m && e.p === s.p).material, meshes: [] });
     const d = this.avatar.small?.[i];
-    if (!d) return true;
+    if (!d && !drawn) return true;
     const x = s.uv.getX(a) * (1 - u - w) + s.uv.getX(b) * u + s.uv.getX(c) * w, y = s.uv.getY(a) * (1 - u - w) + s.uv.getY(b) * u + s.uv.getY(c) * w, wrap = q => Math.floor((q - Math.floor(q)) * 256);
+    if (drawn) { const { width: S } = mat.map.image, dot = q => Math.min(S - 1, Math.max(0, Math.floor((mat.map.wrapS === THREE.ClampToEdgeWrapping ? q : q - Math.floor(q)) * S))); return drawn.getImageData(dot(x), dot(y), 1, 1).data[3] > 60; }
     return d[(wrap(y) * 256 + wrap(x)) * 4 + 3] > 60;
   }
   dispose() { for (const s of this.shapes.values()) s.meshes.forEach(x => { x.mesh.removeFromParent(); x.mesh.geometry.dispose(); }); }

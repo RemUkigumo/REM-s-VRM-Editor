@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>REM's VRM Editor</title>
-<meta name="claude:search" content="A 3D workspace for VRM avatars that runs in the browser. Drop in an avatar to see it in 3D, give it a looping face animation, select parts, loose pieces or painted areas and change their colour, material and glow, attach moving objects and wings, add particles and a song, lower the triangle count of avatars and GLB files, and export it for the game MEs. A 3D stage with a loop timeline and a side panel of controls.">
+<meta name="claude:search" content="A 3D workspace for VRM avatars that runs in the browser. Drop in an avatar to see it in 3D, give it a looping face animation, put pictures on it as stickers, select parts, loose pieces or painted areas and change their colour, material and glow, attach moving objects and wings, add particles and a song that lights can follow, film a clip, edit GLB world objects the same way, lower the triangle count of avatars and GLB files, and export it for the game MEs. A 3D stage with a loop timeline and a side panel of controls.">
 <link rel="stylesheet" href="style.css">
 <script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
 </head>
@@ -14,9 +14,9 @@
   <p id="fileName"></p>
   <button id="undo" class="quiet icon" title="Undo (Ctrl+Z)" aria-label="Undo" disabled><svg viewBox="0 0 24 24"><path d="M9 6 4 11l5 5M4 11h10a5 5 0 0 1 0 10h-3"/></svg></button>
   <button id="redo" class="quiet icon" title="Redo (Ctrl+Y)" aria-label="Redo" disabled><svg viewBox="0 0 24 24"><path d="m15 6 5 5-5 5M20 11H10a5 5 0 0 0 0 10h3"/></svg></button>
-  <button id="openBtn" class="quiet">Open<span> avatar</span></button>
+  <button id="openBtn" class="quiet">Open<span> a file</span></button>
   <button id="exportBtn" class="main" disabled>Export</button>
-  <input id="file" type="file" hidden><input id="objectFile" type="file" hidden><input id="musicFile" type="file" hidden>
+  <input id="file" type="file" hidden><input id="objectFile" type="file" hidden><input id="musicFile" type="file" hidden><input id="stickerFile" type="file" accept="image/*" hidden>
 </header>
 
 <main>
@@ -24,10 +24,11 @@
     <canvas id="view"></canvas>
     <div class="cams">
       <button data-cam="face">Face</button><button data-cam="front">Front</button><button data-cam="left">Side</button><button data-cam="back">Back</button><button data-cam="top">Top</button>
-      <button id="glowBtn" title="Shows how strong glow looks in the game">Glow</button>
+      <button id="clipBtn">Film a clip</button><button id="glowBtn" title="Shows how strong glow looks in the game">Glow</button>
     </div>
     <div id="grips" role="group" aria-label="Object handles" hidden></div>
     <div id="ring" hidden></div>
+    <div id="filming" hidden><b id="filmTime"></b><button id="filmStop">Cancel</button></div>
     <button id="drop">
       <svg viewBox="0 0 200 200" aria-hidden="true">
         <path class="hair" d="M28 112C20 50 58 14 100 14s80 36 72 98c-3 26-8 46-16 60H44c-8-14-13-34-16-60Z"/>
@@ -39,10 +40,10 @@
         <circle class="blush" cx="62" cy="132" r="8"/><circle class="blush" cx="138" cy="132" r="8"/>
       </svg>
       <strong>Drop your avatar here</strong>
-      <span>or tap to choose a .vrm file. It stays on your device.</span>
+      <span>or tap to choose a .vrm avatar or a .glb object. It stays on your device.</span>
     </button>
     <div id="start" hidden><h2>Your projects</h2><div id="projects"></div></div>
-    <div class="corner"><button data-shrink>Shrink a GLB</button><button id="bug">Report a bug</button></div>
+    <div class="corner"><button data-help>How it works</button><button data-shrink>Shrink a GLB</button><button id="bug">Report a bug</button></div>
     <p id="status" role="status" hidden></p>
   </section>
 
@@ -80,6 +81,14 @@
   <div id="doneChecks"></div>
   <button id="save" class="main wide">Save the avatar</button>
   <button id="closeDone" class="quiet wide">Keep editing</button>
+</dialog>
+
+<div id="help" role="dialog" aria-label="How it works" hidden></div>
+
+<dialog id="clip">
+  <h2>Film a clip</h2>
+  <div id="clipBody"></div>
+  <button id="clipClose" class="quiet wide">Close</button>
 </dialog>
 
 <dialog id="light">
