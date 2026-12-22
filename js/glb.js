@@ -2,7 +2,7 @@
 // new data goes after the old, so every index in the avatar stays valid.
 
 const ARRAYS = { 5120: Int8Array, 5121: Uint8Array, 5122: Int16Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array };
-const SIZES = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16 };
+export const SIZES = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16 };
 const pad = n => (4 - n % 4) % 4;
 
 export function readGlb(buffer) {
@@ -48,15 +48,59 @@ export class GlbEditor {
   }
   read(index) { // only for data that was in the file from the start
     const a = this.json.accessors[index], n = SIZES[a.type], T = ARRAYS[a.componentType];
-    const out = new T(a.count * n);
-    if (a.bufferView === undefined) return out;
-    const view = this.json.bufferViews[a.bufferView], step = view.byteStride ?? n * T.BYTES_PER_ELEMENT;
-    const start = this.bin.byteOffset + (view.byteOffset ?? 0) + (a.byteOffset ?? 0);
-    for (let i = 0; i < a.count; i++) {
-      const from = start + i * step;
-      out.set(new T(this.bin.buffer.slice(from, from + n * T.BYTES_PER_ELEMENT)), i * n);
+    const take = (viewIndex, offset, count, T, n) => {
+      const view = this.json.bufferViews[viewIndex], size = n * T.BYTES_PER_ELEMENT, step = view.byteStride ?? size;
+      const start = this.bin.byteOffset + (view.byteOffset ?? 0) + (offset ?? 0);
+      if (step === size) return new T(this.bin.buffer.slice(start, start + count * size));
+      const out = new T(count * n);
+      for (let i = 0; i < count; i++) out.set(new T(this.bin.buffer.slice(start + i * step, start + i * step + size)), i * n);
+      return out;
+    };
+    const out = a.bufferView === undefined ? new T(a.count * n) : take(a.bufferView, a.byteOffset, a.count, T, n);
+    if (a.sparse) {
+      const { count, indices, values } = a.sparse;
+      const at = take(indices.bufferView, indices.byteOffset, count, ARRAYS[indices.componentType], 1);
+      const v = take(values.bufferView, values.byteOffset, count, T, n);
+      at.forEach((i, k) => out.set(v.subarray(k * n, k * n + n), i * n));
     }
     return out;
+  }
+  // Leaves out data that nothing points at any more, such as the triangles a smaller copy replaced.
+  dropUnused() {
+    const { json } = this, seen = new Set(), use = [];
+    const each = f => {
+      for (const m of json.meshes) for (const p of m.primitives) {
+        if (p.indices !== undefined) p.indices = f(p.indices);
+        for (const set of [p.attributes, ...p.targets ?? []]) if (!seen.has(set)) { seen.add(set); for (const k in set) set[k] = f(set[k]); }
+      }
+      for (const s of json.skins ?? []) if (s.inverseBindMatrices !== undefined) s.inverseBindMatrices = f(s.inverseBindMatrices);
+      for (const a of json.animations ?? []) for (const s of a.samplers) if (!seen.has(s)) { seen.add(s); s.input = f(s.input); s.output = f(s.output); }
+      for (const n of json.nodes) for (const [k, v] of Object.entries(n.extensions?.EXT_mesh_gpu_instancing?.attributes ?? {})) n.extensions.EXT_mesh_gpu_instancing.attributes[k] = f(v);
+      seen.clear();
+    };
+    each(i => { use[i] = 1; return i; });
+    let next = 0;
+    const accessorAt = json.accessors.map((_, i) => use[i] ? next++ : -1);
+    json.accessors = json.accessors.filter((_, i) => use[i]);
+    each(i => accessorAt[i]);
+
+    const holders = [], look = x => { // everything that says { bufferView: n }
+      if (!x || typeof x !== 'object') return;
+      if (Number.isInteger(x.bufferView)) holders.push(x);
+      for (const v of Object.values(x)) look(v);
+    };
+    for (const [k, v] of Object.entries(json)) if (k !== 'extras') look(v);
+    const views = [...new Set(holders.map(h => h.bufferView))].sort((a, b) => a - b), viewAt = new Map(views.map((v, i) => [v, i]));
+    for (const h of holders) h.bufferView = viewAt.get(h.bufferView);
+    let from = 0;
+    const starts = this.pieces.map(p => { const at = from; from += p.byteLength; return at; }), old = this.pieces;
+    this.pieces = []; this.length = 0;
+    json.bufferViews = views.map(i => {
+      const v = json.bufferViews[i], at = v.byteOffset ?? 0;
+      let k = starts.length - 1;
+      while (starts[k] > at || !old[k].byteLength) k--;
+      return { ...v, byteOffset: this.bytes(old[k].subarray(at - starts[k], at - starts[k] + v.byteLength)) };
+    });
   }
   uses(...names) {
     const used = this.json.extensionsUsed ??= [];

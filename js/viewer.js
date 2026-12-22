@@ -1,70 +1,127 @@
-// The 3D stage: camera, light, tapping on parts.
+// The 3D workspace: camera, light, floor, glow, and the handles for moving objects.
 import * as THREE from 'three';
 import { OrbitControls } from '../vendor/OrbitControls.js';
+import { TransformControls } from '../vendor/TransformControls.js';
+import { EffectComposer } from '../vendor/EffectComposer.js';
+import { RenderPass } from '../vendor/RenderPass.js';
+import { UnrealBloomPass } from '../vendor/UnrealBloomPass.js';
+import { OutputPass } from '../vendor/OutputPass.js';
+import { studio } from './room.js';
+
+const SHOTS = { front: [0, 0, 1], back: [0, 0, -1], left: [1, 0, 0], right: [-1, 0, 0], top: [0, 1, 0.001] };
 
 export class Viewer {
   constructor(canvas) {
     this.canvas = canvas;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     this.scene = new THREE.Scene();
+    this.scene.background = this.backdrop();
     this.camera = new THREE.PerspectiveCamera(28, 1, 0.05, 100);
-    const sun = new THREE.DirectionalLight(0xffffff, Math.PI * 0.75);
+    const sun = new THREE.DirectionalLight(0xffffff, Math.PI * 0.7);
     sun.position.set(0.6, 1.4, 2);
-    this.scene.add(sun, new THREE.AmbientLight(0xffffff, Math.PI * 0.35));
+    this.scene.add(sun, new THREE.AmbientLight(0xffffff, Math.PI * 0.27));
+    this.scene.environment = studio(this.renderer);
+    this.scene.environmentIntensity = 0.6;
+    this.floor = new THREE.GridHelper(6, 24, 0x8fcdf5, 0x5b6771);
+    Object.assign(this.floor.material, { transparent: true, opacity: 0.2, depthWrite: false });
+    this.floor.visible = false;
+    this.scene.add(this.floor);
+
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
     this.controls.minDistance = 0.2;
     this.controls.maxDistance = 12;
+    this.controls.zoomToCursor = true;
+    this.handles = new TransformControls(this.camera, canvas);
+    this.handles.setSize(matchMedia('(pointer:coarse)').matches ? 1.15 : 0.8);
+    this.handles.setSpace('local');
+    this.handles.addEventListener('dragging-changed', e => { this.controls.enabled = !e.value; });
+    this.scene.add(this.handles.getHelper());
+
+    this.composer = new EffectComposer(this.renderer, new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 4 }));
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(4, 4), 0.36, 0.45, 1.4);
+    // Judge by the brightest colour channel: a full red or blue glow is dark for the eye, but still glows.
+    this.bloom.materialHighPassFilter.fragmentShader = this.bloom.materialHighPassFilter.fragmentShader.replace(/float v = luminance\([^;]+;/, 'float v = max( texel.r, max( texel.g, texel.b ) );').replace(/gl_FragColor/, 'texel = min( texel, vec4( 2.5 ) );\n\t\t\tgl_FragColor'); // a tiny sun reflection must not flood the picture
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.composer.addPass(this.bloom);
+    this.composer.addPass(new OutputPass());
+    this.glow = true;
+
     this.resizer = new ResizeObserver(() => this.resize());
     this.resizer.observe(canvas.parentElement);
     this.resize();
+  }
+  backdrop() {
+    const c = Object.assign(document.createElement('canvas'), { width: 256, height: 256 }), g = c.getContext('2d'), r = g.createRadialGradient(128, 115, 0, 128, 115, 190);
+    r.addColorStop(0, '#39424a'); r.addColorStop(1, '#0b0d0f');
+    g.fillStyle = r; g.fillRect(0, 0, 256, 256);
+    const t = new THREE.CanvasTexture(c);
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
   }
   resize() {
     const { clientWidth: w, clientHeight: h } = this.canvas.parentElement;
     if (!w || !h) return;
     this.renderer.setSize(w, h, false);
+    this.composer.setPixelRatio(this.renderer.getPixelRatio());
+    this.composer.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     if (this.shot) this.look(this.shot);
     this.draw(); // resizing empties the canvas
   }
-  show(vrm) {
+  show(vrm, meshes) {
     this.vrm = vrm;
     this.scene.add(vrm.scene);
     vrm.update(0);
     vrm.scene.updateMatrixWorld(true);
-    this.box = new THREE.Box3().setFromObject(vrm.scene, true);
+    this.box = new THREE.Box3();
+    for (const m of meshes) if (m.isSkinnedMesh) this.box.expandByObject(m, true); // things that float around it do not count
+    if (this.box.isEmpty()) this.box.setFromObject(vrm.scene, true);
     const head = vrm.humanoid.getNormalizedBoneNode('head');
     this.head = head ? head.getWorldPosition(new THREE.Vector3()) : new THREE.Vector3(0, this.box.max.y * 0.88, 0);
+    this.floor.visible = true;
   }
-  remove(vrm) { this.scene.remove(vrm.scene); this.vrm = null; }
+  remove(vrm) { this.handles.detach(); this.scene.remove(vrm.scene); this.vrm = null; }
   look(shot) {
     this.shot = shot;
     if (!this.box) return;
-    const size = this.box.getSize(new THREE.Vector3()), half = Math.tan(this.camera.fov * Math.PI / 360);
-    const target = new THREE.Vector3(0, (this.box.min.y + this.box.max.y) / 2, 0);
-    let tall = size.y * 1.12, wide = Math.min(size.x, size.y) * 1.1;
+    const size = this.box.getSize(new THREE.Vector3()), target = new THREE.Vector3(0, (this.box.min.y + this.box.max.y) / 2, 0), way = new THREE.Vector3(...SHOTS[shot] ?? SHOTS.front);
+    let tall = size.y * 1.12, wide = Math.min(size.x, size.y) * 1.1, deep = 0;
     if (shot === 'face') {
       const top = this.box.max.y;
       tall = wide = Math.max((top - this.head.y) * 1.5, size.y * 0.16);
       target.set(this.head.x, this.head.y + (top - this.head.y) * 0.4, this.head.z);
+      deep = Math.max(0.1, this.box.max.z - this.head.z);
     }
-    const far = Math.max(tall / 2 / half, wide / 2 / half / this.camera.aspect) + (shot === 'face' ? Math.max(0.1, this.box.max.z - this.head.z) : 0);
+    if (shot === 'top') { tall = Math.max(size.z, 1); deep = size.y / 2; }
+    this.place(target, way, tall, wide, deep);
+  }
+  place(target, way, tall, wide, deep = 0) {
+    const half = Math.tan(this.camera.fov * Math.PI / 360);
     this.controls.target.copy(target);
-    this.camera.position.set(target.x, target.y, target.z + (shot === 'back' ? -far : far));
+    this.camera.position.copy(target).addScaledVector(way.normalize(), Math.max(tall / 2 / half, wide / 2 / half / this.camera.aspect) + deep);
     this.controls.update();
   }
-  // The material name under a point on the screen, or null.
-  pick(x, y) {
-    if (!this.vrm) return null;
+  focus(object) { // brings one thing to the middle and keeps the angle
+    const box = new THREE.Box3().setFromObject(object, true), s = box.getSize(new THREE.Vector3()).length() || 0.3;
+    this.shot = null;
+    this.place(box.getCenter(new THREE.Vector3()), this.camera.position.clone().sub(this.controls.target), s * 1.6, s * 1.6);
+  }
+  ray(x, y) {
     const r = this.canvas.getBoundingClientRect(), ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2((x - r.left) / r.width * 2 - 1, 1 - (y - r.top) / r.height * 2), this.camera);
-    for (const hit of ray.intersectObject(this.vrm.scene, true)) {
-      const list = [hit.object.material].flat(), m = list[hit.face.materialIndex] ?? list[0];
-      if (m.visible !== false) return m.name.replace(/ \(Outline\)$/, '');
-    }
-    return null;
+    return ray;
   }
-  draw() { this.controls.update(); this.renderer.render(this.scene, this.camera); }
+  // Is a move, turn or size handle under the finger?
+  onHandle(e) {
+    if (!this.handles.object) return false;
+    this.handles.pointerHover(this.handles._getPointer(e));
+    return this.handles.axis !== null;
+  }
+  draw() {
+    this.controls.update();
+    if (this.glow) this.composer.render(); else this.renderer.render(this.scene, this.camera);
+  }
 }

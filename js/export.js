@@ -2,15 +2,22 @@
 // one clip, copied face shapes, moving parts as real joints, and "keep-alive" joints
 // (without a moving joint MEs freezes a face loop after 2 seconds).
 import * as THREE from 'three';
-import { GlbEditor, readGlb } from './glb.js';
-import { faceKeys, pulseAt, motionAt, cyclesFor } from './loop.js';
-import { humanBones, isVrm0, placement, restWorlds } from './rig.js';
+import { GlbEditor } from './glb.js';
+import { WEIGHTS, faceKeys, motionAt, cyclesFor } from './loop.js';
+import { humanBones, placeIn, placement, restWorlds } from './rig.js';
+import { build, holesIn, isTouched, lookOf, moving, partOf, pieceMovers, split } from './plan.js';
+import { restPose, unpackMask, writeShape } from './geometry.js';
+import { dress } from './dress.js';
+import { copiesOf, copyShape } from './objects.js';
+import { keysPerSecond, swarmMaterial, swarmPose, swarmShape } from './particles.js';
+import { hairIsSet, writeHair } from './hair.js';
 
-export function exportAvatar({ source, loop, events, face, shapes, parts, objects, music }) {
-  const g = new GlbEditor(source), { json } = g;
+// live: what is on screen (its measurements are reused). models: object id -> readObject() result. music: { bytes, mime, name, volume, range }
+export async function exportAvatar({ avatar, live, doc, files, models, music, shapes, tall }) {
+  const { loop } = doc, g = new GlbEditor(avatar.source), { json } = g;
   const worlds = restWorlds(json), bones = humanBones(json);
   json.animations = json.animations?.length ? json.animations : [{ name: 'Loop', samplers: [], channels: [] }];
-  const clip = json.animations[0];
+  const clip = json.animations[0], joints = [], waiting = [];
   repeatClip(g, clip, loop);
 
   const key = (times, values, type, target) => {
@@ -22,18 +29,23 @@ export function exportAvatar({ source, loop, events, face, shapes, parts, object
     g.uses('KHR_animation_pointer');
     key(times, values, type, { path: 'pointer', extensions: { KHR_animation_pointer: { pointer } } });
   };
-  const newJoint = (parent, node, world) => {
-    const i = json.nodes.push(node) - 1;
-    (json.nodes[parent].children ??= []).push(i);
-    joints.push({ i, world });
-    return i;
+  const addNode = (parent, node) => { const i = json.nodes.push(node) - 1; (json.nodes[parent].children ??= []).push(i); return i; };
+  const newJoint = (parent, node, world) => { const i = addNode(parent, node); joints.push({ i, world }); return i; };
+  const motionKeys = (node, o, side) => {
+    const n = cyclesFor(loop, o.seconds) * 16, times = Array.from({ length: n + 1 }, (_, i) => loop * i / n), poses = times.map(t => motionAt(o, t, loop, side));
+    if (o.motion === 'float') key(times, poses.flatMap(p => p.t), 'VEC3', { node, path: 'translation' });
+    else if (o.motion === 'pulse') key(times, poses.flatMap(p => [p.s, p.s, p.s]), 'VEC3', { node, path: 'scale' });
+    else if (o.motion !== 'still') key(times, poses.flatMap(p => p.r), 'VEC4', { node, path: 'rotation' });
   };
-  const joints = [];
+  const kit = { g, json, clip, joints, waiting, key, pointerKey, addNode, newJoint, motionKeys, worlds, bones, loop };
 
-  if (events.length) addFace(g, clip, key, faceKeys(events, face, loop), shapes, face);
-  for (const p of parts) if (p.effect) addEffect(g, p, loop, pointerKey);
-  for (const o of objects) addObject(g, o, placement(json, worlds, bones, o), worlds[bones[o.bone]], bones[o.bone], loop, key, newJoint);
+  addShapes(kit, avatar, live, doc, files);
+  if (doc.events.length) addFace(g, clip, key, faceKeys(doc.events, doc.face, loop), shapes, doc.face);
+  for (const o of doc.objects) addObject(kit, o, models.get(o.id));
+  if (doc.swarms.length) addSwarms(kit, doc.swarms, tall);
   if (music) addMusic(g, music, bones.hips ?? 0);
+  if (hairIsSet(doc.hair)) writeHair(g, avatar, doc.hair);
+  await Promise.all(waiting);
 
   if (clip.channels.length) keepAlive(json, clip, worlds, bones, loop, key, newJoint);
   else json.animations.shift();
@@ -41,7 +53,133 @@ export function exportAvatar({ source, loop, events, face, shapes, parts, object
   registerJoints(g, joints);
   declareExtensions(g);
   dropWrongBounds(json);
+  g.dropUnused();
   return g.toBlob();
+}
+
+/* ---------- parts, pieces, painted areas and their looks ---------- */
+function addShapes(kit, avatar, live, doc, files) {
+  const { g, json, joints, newJoint, addNode, motionKeys } = kit, movers = new Map(), glance = doc.face.glance.on && avatar.glance;
+  for (const pick of doc.picks.filter(moving)) {
+    const list = pieceMovers(avatar, pick).map((x, i) => {
+      const node = { name: `Moving_${pick.id}_${i}`, translation: x.place.t.toArray(), rotation: x.place.r.toArray(), scale: x.place.s.toArray() };
+      const holder = addNode(x.parent, node), joint = joints.length, mover = newJoint(holder, { name: `${node.name}_Move` }, x.place.world);
+      motionKeys(mover, pick, x);
+      return { ...x, joint, mover };
+    });
+    movers.set(pick.id, list);
+  }
+  const used = new Map(); // "target|material" -> new material index
+  const materialFor = (target, mi, meshes) => {
+    const id = `${target}|${mi}`;
+    if (used.has(id)) return used.get(id);
+    const paint = doc.picks.find(k => k.id === target && k.kind === 'paint'), own = target === partOf(avatar, meshes.m, meshes.p);
+    let out = mi;
+    if (paint || isTouched(doc, target)) {
+      const look = lookOf(doc, target) ?? { shade: 'original', amount: 0, glow: 0 }, holes = holesIn(doc, target);
+      const ctx = { loop, max: 2048, old: avatar.old, unlit: avatar.unlit, average: live.brightness({ material: mi, meshes: live.targets.get(target) ?? [] }),
+        mask: paint && unpackMask(files.get(paint.mask)), cuts: holes.map(h => unpackMask(files.get(h.mask))), maskKey: [paint?.mask, ...holes.map(h => h.mask)].join(),
+        image: i => avatar.images[i], texture: (key, make, o) => addPicture(kit, key, make, o) };
+      const image = avatar.images[avatar.defs[mi]?.pbrMetallicRoughness?.baseColorTexture?.index];
+      ctx.max = Math.min(4096, Math.max(2048, image?.width ?? 0));
+      const { def, anims } = dress(avatar.defs[mi], look, ctx);
+      if (own && !pieceKeepsOriginal(doc, target)) json.materials[mi] = def; else out = json.materials.push(def) - 1;
+      if (out !== mi) def.name = `${def.name || 'Part'} (${paint ? 'painted' : 'piece'} ${target})`;
+      if (avatar.old) oldMaterial(kit, avatar, def, mi, out);
+      for (const a of anims) kit.pointerKey(a.times, a.times.flatMap(a.at), a.type, `/materials/${out}${a.path}`);
+    }
+    used.set(id, out);
+    return out;
+  };
+  const { loop } = kit;
+  // Pieces and painted areas first: they start from the untouched material.
+  for (const pass of ['new', 'own']) avatar.entries.forEach(({ m, p, material, part }) => {
+    for (const { target } of split(avatar, doc, files, m, p) ?? [{ target: part }]) if ((target === part) === (pass === 'own') && material !== undefined) materialFor(target, material, { m, p });
+  });
+
+  for (const m of new Set(avatar.entries.map(e => e.m))) {
+    const mesh = json.meshes[m], node = json.nodes.findIndex(n => n.mesh === m), skin = json.skins?.[json.nodes[node]?.skin], out = [];
+    const extra = glance && avatar.glance.has(`${m}/0`);
+    mesh.primitives.forEach((prim, p) => {
+      const entry = avatar.entries.find(e => e.m === m && e.p === p), items = entry && split(avatar, doc, files, m, p), more = extra && avatar.glance.get(`${m}/${p}`);
+      if (!items) {
+        if (entry && entry.material !== undefined) prim.material = materialFor(entry.part, entry.material, { m, p });
+        if (extra) prim.targets = [...prim.targets ?? [], ...(more ?? []).map(t => Object.fromEntries(Object.entries(t).map(([k, x]) => [k, g.accessor(x.a, x.type)])))];
+        return out.push(prim);
+      }
+      for (const item of items) {
+        const material = materialFor(item.target, entry.material, { m, p }), data = build(avatar, m, p, item, more), move = moving(item.pick) && movers.get(item.pick.id);
+        const rest = { ...prim, material, extras: prim.extras };
+        delete rest.extensions;
+        if (!move) { out.push({ ...rest, ...writeShape(g, data) }); continue; }
+        const slots = data.from.map(v => move.find(x => x.has(`${m}/${p}`, v)) ?? move[0]);
+        if (move[0].rigid) { // no skin: the piece becomes its own mesh below its joint
+          const to = slots[0], t = new THREE.Vector3(), r = new THREE.Quaternion(), s = new THREE.Vector3();
+          to.place.world.clone().invert().multiply(kit.worlds[to.parent]).decompose(t, r, s);
+          data.targets = [];
+          const { targets, ...clean } = rest;
+          addNode(to.mover, { name: 'Moving piece', translation: t.toArray(), rotation: r.toArray(), scale: s.toArray(), mesh: json.meshes.push({ primitives: [{ ...clean, ...writeShape(g, data) }] }) - 1 });
+          continue;
+        }
+        const at = restPose(avatar, m, avatar.prims.get(`${m}/${p}`)).at, front = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), avatar.old ? Math.PI : 0), v = new THREE.Vector3();
+        data.from.forEach((s, i) => { v.fromArray(at, s * 3).applyQuaternion(front).toArray(data.attrs.POSITION.a, i * 3); });
+        data.attrs.JOINTS_0 = { a: Uint16Array.from(slots.flatMap(s => [skin.joints.length + s.joint, 0, 0, 0])), n: 4, type: 'VEC4' };
+        data.attrs.WEIGHTS_0 = { a: Float32Array.from(slots.flatMap(() => [1, 0, 0, 0])), n: 4, type: 'VEC4' };
+        for (const k of ['JOINTS_1', 'WEIGHTS_1']) delete data.attrs[k];
+        out.push({ ...rest, ...writeShape(g, data) });
+      }
+    });
+    if (!out.length) { for (const n of json.nodes) if (n.mesh === m) { delete n.mesh; delete n.skin; delete n.weights; } out.push(...mesh.primitives); }
+    mesh.primitives = out;
+    if (!extra) continue;
+    const count = out[0].targets.length - 2, names = [...mesh.extras?.targetNames ?? mesh.primitives[0].extras?.targetNames ?? Array.from({ length: count }, (_, i) => `shape_${i}`), 'Look_L', 'Look_R'];
+    mesh.weights = [...mesh.weights ?? Array(count).fill(0), 0, 0];
+    mesh.extras = { ...mesh.extras, targetNames: names };
+    for (const p of out) p.extras = { ...p.extras, targetNames: names };
+    for (const n of json.nodes) if (n.mesh === m && n.weights) n.weights = [...n.weights, 0, 0];
+  }
+}
+// True while something else still needs the material as it was.
+function pieceKeepsOriginal(doc, part) { return doc.picks.some(k => k.part === part && !isTouched(doc, k.id) && k.kind === 'piece'); }
+
+function addPicture({ g, json, waiting }, key, make, { alpha, clamp } = {}) {
+  const known = g.pictures ??= new Map();
+  if (known.has(key)) return known.get(key);
+  const canvas = make(), image = { mimeType: alpha ? 'image/png' : 'image/jpeg', name: key.split(',')[0] };
+  waiting.push(new Promise((ok, no) => canvas.toBlob(async b => { try { image.bufferView = g.view(new Uint8Array(await b.arrayBuffer())); ok(); } catch (e) { no(e); } }, image.mimeType, 0.93)));
+  const wrap = clamp ? 33071 : 10497;
+  const sampler = (json.samplers ??= []).push({ magFilter: 9729, minFilter: 9987, wrapS: wrap, wrapT: wrap }) - 1;
+  const index = (json.textures ??= []).push({ sampler, source: (json.images ??= []).push(image) - 1 }) - 1;
+  known.set(key, index);
+  return index;
+}
+
+// VRM 0.x keeps its toon settings in a list of its own, one per material.
+function oldMaterial({ json }, avatar, def, from, to) {
+  const list = json.extensions.VRM.materialProperties ??= [], toon = def.extensions?.VRMC_materials_mtoon;
+  const was = structuredClone(avatar.json.extensions.VRM.materialProperties?.[from] ?? {});
+  const blank = { name: def.name, shader: 'VRM_USE_GLTFSHADER', renderQueue: 2000, floatProperties: {}, vectorProperties: {}, textureProperties: {}, keywordMap: {}, tagMap: {} };
+  if (!toon) { list[to] = { ...blank, renderQueue: def.alphaMode === 'BLEND' ? 3000 : def.alphaMode === 'MASK' ? 2450 : 2000 }; return; }
+  delete def.extensions.VRMC_materials_mtoon;
+  if (!Object.keys(def.extensions).length) delete def.extensions;
+  const srgb = c => new THREE.Color(...c).getRGB({}, THREE.SRGBColorSpace), four = (c, a = 1) => { const { r, g, b } = srgb(c); return [r, g, b, a]; };
+  const pbr = def.pbrMetallicRoughness, mask = def.alphaMode === 'MASK', blend = def.alphaMode === 'BLEND';
+  const next = was.shader === 'VRM/MToon' ? was : { ...blank, shader: 'VRM/MToon',
+    floatProperties: { _Cutoff: 0.5, _BumpScale: 1, _ReceiveShadowRate: 1, _ShadingGradeRate: 1, _ShadeShift: 0, _ShadeToony: 0.9, _LightColorAttenuation: 0, _IndirectLightIntensity: 0.1, _RimLightingMix: 0, _RimFresnelPower: 1, _RimLift: 0,
+      _OutlineWidth: 0, _OutlineScaledMaxDistance: 1, _OutlineLightingMix: 1, _DebugMode: 0, _OutlineWidthMode: 0, _OutlineColorMode: 0, _CullMode: def.doubleSided ? 0 : 2, _OutlineCullMode: 1, _MToonVersion: 38 },
+    vectorProperties: { _EmissionColor: [0, 0, 0, 1], _OutlineColor: [0, 0, 0, 1], _RimColor: [0, 0, 0, 1] } };
+  next.name = def.name;
+  next.vectorProperties._Color = four(pbr.baseColorFactor, pbr.baseColorFactor[3]);
+  if (toon.shadeColorFactor) next.vectorProperties._ShadeColor = four(toon.shadeColorFactor);
+  const set = (k, t) => { if (t) next.textureProperties[k] = t.index; else delete next.textureProperties[k]; };
+  set('_MainTex', pbr.baseColorTexture); set('_ShadeTexture', toon.shadeMultiplyTexture);
+  if (mask || blend || was.shader !== 'VRM/MToon') {
+    Object.assign(next.floatProperties, { _BlendMode: blend ? 2 : mask ? 1 : 0, _SrcBlend: blend ? 5 : 1, _DstBlend: blend ? 10 : 0, _ZWrite: blend ? 0 : 1, _Cutoff: def.alphaCutoff ?? 0.5 });
+    next.keywordMap = { ...next.keywordMap, _ALPHATEST_ON: mask, _ALPHABLEND_ON: blend };
+    next.tagMap = { RenderType: blend ? 'Transparent' : mask ? 'TransparentCutout' : 'Opaque' };
+    next.renderQueue = blend ? 3000 : mask ? 2450 : 2000;
+  }
+  list[to] = next;
 }
 
 // A clip that was already inside is repeated until the new loop ends.
@@ -99,8 +237,8 @@ export function shapeBinds(json, name) {
 
 function addFace(g, clip, key, keys, shapes, face) {
   const { json } = g, added = new Map(); // mesh -> [{ kind, weight }]
-  for (const kind of ['blink', 'smile', 'wink']) {
-    if (!face[kind].on || !shapes[kind]) continue;
+  for (const kind of WEIGHTS) {
+    if (!face[kind.replace(/[LR]$/, '')]?.on || !shapes[kind]) continue;
     for (const { mesh: mi, index, weight } of shapeBinds(json, shapes[kind])) {
       const mesh = json.meshes[mi];
       if (!mesh.primitives.every(p => p.targets?.[index])) continue;
@@ -137,52 +275,9 @@ function addFace(g, clip, key, keys, shapes, face) {
   }
 }
 
-/* ---------- colour, glow, fade ---------- */
-function addEffect(g, part, loop, pointerKey) {
-  const { json } = g, { type, colour, strength, seconds } = part.effect;
-  const cycles = cyclesFor(loop, seconds), n = cycles * 16;
-  const times = Array.from({ length: n + 1 }, (_, i) => loop * i / n);
-  const level = i => pulseAt(i % n / n * loop, loop, cycles) * strength;
-  const to = new THREE.Color(colour).toArray();
-
-  json.materials.forEach((m, mi) => {
-    if ((m.name ?? '') !== part.key) return;
-    m.extensions ??= {};
-    const old = json.extensions?.VRM?.materialProperties?.[mi];
-    // MEs ignores animated colours on VRM 0.x toon materials; as plain glTF materials they play.
-    if (old) old.shader = 'VRM_USE_GLTFSHADER';
-    const pbr = m.pbrMetallicRoughness ??= {};
-    if (type === 'glow') {
-      if (m.extensions.KHR_materials_unlit || m.extensions.VRMC_materials_mtoon) {
-        delete m.extensions.KHR_materials_unlit; // unlit materials cannot glow
-        pbr.metallicFactor = 0; // left out it means "chrome", which nobody saw while the part was unlit
-        pbr.roughnessFactor = Math.max(pbr.roughnessFactor ?? 0.9, 0.6);
-      }
-      m.emissiveFactor = to.map(c => c * strength); // a dark start could be loaded as "never glows"
-      if (pbr.baseColorTexture) m.emissiveTexture = structuredClone(pbr.baseColorTexture); else delete m.emissiveTexture;
-      m.extensions.KHR_materials_emissive_strength = { emissiveStrength: GLOW };
-      g.uses('KHR_materials_emissive_strength');
-      pointerKey(times, times.flatMap((_, i) => to.map(c => c * level(i))), 'VEC3', `/materials/${mi}/emissiveFactor`);
-    } else {
-      const from = pbr.baseColorFactor ??= [1, 1, 1, 1];
-      if (type === 'fade') {
-        m.alphaMode = 'BLEND';
-        delete m.alphaCutoff;
-        const toon = m.extensions.VRMC_materials_mtoon;
-        if (toon) toon.transparentWithZWrite = true;
-      }
-      const at = l => type === 'fade' ? [from[0], from[1], from[2], from[3] * (1 - l)] : [0, 1, 2].map(c => from[c] + (to[c] - from[c]) * l).concat(from[3]);
-      pointerKey(times, times.flatMap((_, i) => at(level(i))), 'VEC4', `/materials/${mi}/pbrMetallicRoughness/baseColorFactor`);
-    }
-    if (!Object.keys(m.extensions).length) delete m.extensions;
-  });
-}
-export const GLOW = 2;
-
 /* ---------- objects ---------- */
-function addObject(g, o, place, boneWorld, bone, loop, key, newJoint) {
-  const { json } = g, src = structuredClone(o.source.json), old = isVrm0(json);
-  const start = {}, offset = g.bytes(o.source.bin);
+function addObject(kit, o, model) {
+  const { g, json, worlds, bones, newJoint, addNode, motionKeys } = kit, src = structuredClone(model.source.json), start = {}, offset = g.bytes(model.source.bin);
   const take = (name, list, fix) => { start[name] = (json[name] ??= []).length; for (const x of list ?? []) { fix?.(x); json[name].push(x); } };
   const tex = holder => { // every { index: n } that points at a texture
     for (const [k, v] of Object.entries(holder ?? {})) {
@@ -192,10 +287,6 @@ function addObject(g, o, place, boneWorld, bone, loop, key, newJoint) {
     }
   };
   take('bufferViews', src.bufferViews, v => { v.buffer = 0; v.byteOffset = (v.byteOffset ?? 0) + offset; });
-  take('accessors', src.accessors, a => {
-    if (a.bufferView !== undefined) a.bufferView += start.bufferViews;
-    if (a.sparse) { a.sparse.indices.bufferView += start.bufferViews; a.sparse.values.bufferView += start.bufferViews; }
-  });
   take('images', src.images, i => { if (i.bufferView !== undefined) i.bufferView += start.bufferViews; });
   take('samplers', src.samplers);
   take('textures', src.textures, t => {
@@ -204,46 +295,45 @@ function addObject(g, o, place, boneWorld, bone, loop, key, newJoint) {
     for (const e of Object.values(t.extensions ?? {})) if (e.source !== undefined) e.source += start.images;
   });
   if (!src.materials?.length) src.materials = [{ name: 'Object' }];
-  take('materials', src.materials, m => {
-    tex(m);
-    m.name = `${o.name}: ${m.name ?? 'material'}`;
-  });
-  if (old) for (const m of src.materials) json.extensions.VRM.materialProperties.push({
-    name: m.name, shader: 'VRM_USE_GLTFSHADER', renderQueue: 2000, floatProperties: {}, vectorProperties: {}, textureProperties: {}, keywordMap: {}, tagMap: {} });
-  take('meshes', src.meshes, m => {
-    for (const p of m.primitives) {
-      for (const k in p.attributes) p.attributes[k] += start.accessors;
-      if (p.indices !== undefined) p.indices += start.accessors;
-      for (const t of p.targets ?? []) for (const k in t) t[k] += start.accessors;
-      p.material = (p.material ?? 0) + start.materials;
-      delete p.extensions; // material variants, which MEs does not support
-    }
-  });
-  g.uses(...(src.extensionsUsed ?? []).filter(e => /^(KHR_materials_(?!variants)|KHR_texture_transform|KHR_mesh_quantization|EXT_texture_)/.test(e)));
-  const must = (src.extensionsRequired ?? []).filter(e => e === 'KHR_mesh_quantization' || e.startsWith('EXT_texture_'));
+  take('materials', src.materials, m => { tex(m); m.name = `${o.name}: ${m.name ?? 'material'}`; plainMaterial(json, m.name); });
+  g.uses(...(src.extensionsUsed ?? []).filter(e => /^(KHR_materials_(?!variants)|KHR_texture_transform|EXT_texture_)/.test(e)));
+  const must = (src.extensionsRequired ?? []).filter(e => e.startsWith('EXT_texture_'));
   if (must.length) json.extensionsRequired = [...new Set([...json.extensionsRequired ?? [], ...must])];
 
-  const base = json.nodes.length; // the object's own nodes come first, then its holder
-  for (const n of src.nodes) {
-    if (n.mesh !== undefined) n.mesh += start.meshes;
-    if (n.children) n.children = n.children.map(c => c + base);
-    delete n.camera; delete n.extensions;
-    json.nodes.push(n);
-  }
-  const size = { name: `Object_${o.id}_Size`, scale: Array(3).fill(o.scale), translation: o.centre.map(c => -c * o.scale), children: o.roots.map(r => r + base) };
-  const sizeNode = json.nodes.push(size) - 1;
-  const holder = { name: `Object_${o.id}`, translation: place.t.toArray(), rotation: place.r.toArray(), scale: place.s.toArray() };
-  const holderNode = json.nodes.push(holder) - 1;
-  (json.nodes[bone].children ??= []).push(holderNode);
-  const world = boneWorld.clone().multiply(new THREE.Matrix4().compose(place.t, place.r, place.s));
-  const mover = newJoint(holderNode, { name: `Object_${o.id}_Move`, children: [sizeNode] }, world);
+  copiesOf(o, model).forEach((copy, i) => {
+    const { place, hinge } = copy, bone = bones[place.bone] ?? bones[o.bone], p = placement(json, worlds, { [place.bone]: bone }, place);
+    const primitives = model.prims.map((prim, k) => [prim, copyShape(copy, prim, model.cuts?.get(o.tris)?.[k])]).filter(([, d]) => d).map(([prim, d]) => ({ ...writeShape(g, d), material: (prim.material ?? 0) + start.materials }));
+    if (!primitives.length) return;
+    const name = `Object_${o.id}${i ? '_B' : ''}`, holder = addNode(bone, { name, translation: p.t.toArray(), rotation: p.r.toArray(), scale: p.s.toArray() });
+    const mover = newJoint(holder, { name: `${name}_Move`, translation: hinge }, p.world.clone().multiply(new THREE.Matrix4().makeTranslation(...hinge)));
+    addNode(mover, { name: `${name}_Shape`, mesh: json.meshes.push({ name, primitives }) - 1 });
+    motionKeys(mover, o, copy);
+  });
+}
+// VRM 0.x files list every material a second time.
+function plainMaterial(json, name) {
+  json.extensions?.VRM?.materialProperties?.push({ name, shader: 'VRM_USE_GLTFSHADER', renderQueue: 2000, floatProperties: {}, vectorProperties: {}, textureProperties: {}, keywordMap: {}, tagMap: {} });
+}
 
-  if (o.motion === 'still') return;
-  const n = cyclesFor(loop, o.seconds) * 16, times = Array.from({ length: n + 1 }, (_, i) => loop * i / n);
-  const poses = times.map(t => motionAt(o, t, loop));
-  if (o.motion === 'float') key(times, poses.flatMap(p => p.t), 'VEC3', { node: mover, path: 'translation' });
-  else if (o.motion === 'pulse') key(times, poses.flatMap(p => [p.s, p.s, p.s]), 'VEC3', { node: mover, path: 'scale' });
-  else key(times, poses.flatMap(p => p.r), 'VEC4', { node: mover, path: 'rotation' });
+/* ---------- particles ---------- */
+function addSwarms({ g, json, worlds, loop, key, addNode, newJoint }, swarms, tall) {
+  const root = json.skins?.[0]?.joints[0] ?? json.scenes[json.scene ?? 0].nodes[0];
+  const at = placeIn(json, worlds[root], new THREE.Vector3());
+  const holder = addNode(root, { name: 'Particles', translation: at.t.toArray(), rotation: at.r.toArray(), scale: at.s.toArray() });
+  swarms.forEach((s, n) => {
+    const shape = swarmShape(s.kind), material = json.materials.push(swarmMaterial(s)) - 1;
+    plainMaterial(json, json.materials[material].name);
+    const mesh = json.meshes.push({ name: `Particles_${s.kind}`, primitives: [{ material, attributes: { POSITION: g.accessor(shape.position, 'VEC3'), NORMAL: g.accessor(shape.normal, 'VEC3') }, indices: g.accessor(shape.index, 'SCALAR') }] }) - 1;
+    const count = Math.round(loop * keysPerSecond(s)), times = Array.from({ length: count + 1 }, (_, i) => loop * i / count);
+    for (let i = 0; i < s.count; i++) {
+      const poses = times.map((t, k) => swarmPose(s, i, k === count ? 0 : t, loop, tall)), first = poses[0];
+      // Turns must take the short way round.
+      poses.forEach((p, k) => { if (k && p.r.reduce((d, v, j) => d + v * poses[k - 1].r[j], 0) < 0) p.r = p.r.map(v => -v); });
+      const world = at.world.clone().multiply(new THREE.Matrix4().compose(new THREE.Vector3(...first.t), new THREE.Quaternion(...first.r), new THREE.Vector3(...first.s)));
+      const node = newJoint(holder, { name: `Particle_${n}_${i}`, mesh, translation: first.t, rotation: first.r, scale: first.s }, world);
+      for (const [path, k, type] of [['translation', 't', 'VEC3'], ['rotation', 'r', 'VEC4'], ['scale', 's', 'VEC3']]) key(times, poses.flatMap(p => p[k]), type, { node, path });
+    }
+  });
 }
 
 /* ---------- music ---------- */
@@ -301,24 +391,3 @@ function registerJoints(g, joints) {
   }
 }
 
-/* ---------- objects from disk ---------- */
-const BIG = 1.5, SMALL = 0.03; // metres; sizes outside this are brought to 0.5 m
-export function readObject(buffer) {
-  const source = readGlb(buffer), { json } = source;
-  if (!json.meshes?.length) throw new Error('There is no shape inside.');
-  if (json.skins?.length) throw new Error('It has its own bones. Save it without a rig first.');
-  json.accessors ??= []; json.nodes ??= [];
-  const roots = json.scenes?.[json.scene ?? 0]?.nodes ?? json.nodes.map((_, i) => i).filter(i => !json.nodes.some(n => n.children?.includes(i)));
-  const worlds = restWorlds(json), box = new THREE.Box3(), seen = new Set();
-  const look = i => {
-    if (seen.has(i)) return; seen.add(i);
-    for (const p of json.meshes[json.nodes[i].mesh]?.primitives ?? []) {
-      const a = json.accessors[p.attributes.POSITION], unit = a.normalized ? { 5120: 127, 5121: 255, 5122: 32767, 5123: 65535 }[a.componentType] : 1;
-      box.union(new THREE.Box3(new THREE.Vector3(...a.min).divideScalar(unit), new THREE.Vector3(...a.max).divideScalar(unit)).applyMatrix4(worlds[i]));
-    }
-    (json.nodes[i].children ?? []).forEach(look);
-  };
-  roots.forEach(look);
-  const s = box.getSize(new THREE.Vector3()), longest = Math.max(s.x, s.y, s.z) || 1;
-  return { source, roots, centre: box.getCenter(new THREE.Vector3()).toArray(), longest, size: longest > BIG || longest < SMALL ? 0.5 : longest };
-}

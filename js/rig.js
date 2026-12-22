@@ -1,4 +1,5 @@
 // Bones and resting positions, straight from the file, for VRM 0.x and 1.0.
+// "Avatar space" below always means: x to the avatar's left, y up, z forward, in metres.
 import * as THREE from 'three';
 
 export function humanBones(json) { // bone name -> node index
@@ -7,6 +8,8 @@ export function humanBones(json) { // bone name -> node index
   return Object.fromEntries((v0?.humanoid.humanBones ?? []).map(b => [b.bone, b.node]));
 }
 export const isVrm0 = json => !json.extensions?.VRMC_vrm;
+// VRM 0.x files look the other way.
+export const frontOf = json => new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), isVrm0(json) ? Math.PI : 0);
 
 export function restWorlds(json) {
   const out = [];
@@ -21,17 +24,33 @@ export function restWorlds(json) {
   json.nodes.forEach((_, i) => { if (!children.has(i)) walk(i, new THREE.Matrix4()); });
   return out;
 }
+export function parentsOf(json) {
+  const out = [];
+  json.nodes.forEach((n, i) => { for (const c of n.children ?? []) out[c] = i; });
+  return out;
+}
+export const isUnder = (parents, node, top) => { for (let i = node; i !== undefined; i = parents[i]) if (i === top) return true; return false; };
 
-const rad = d => d * Math.PI / 180;
-// Where an object's holder sits inside its bone. Offsets are seen from the avatar:
-// x to its left, y up, z forward, in metres.
+// The place of something that stands at `at`, turned by `turn` (both in avatar space), inside a node.
+export function placeIn(json, nodeWorld, at, turn = new THREE.Quaternion()) {
+  const front = frontOf(json);
+  const world = new THREE.Matrix4().compose(at.clone().applyQuaternion(front), front.clone().multiply(turn), new THREE.Vector3(1, 1, 1));
+  const local = nodeWorld.clone().invert().multiply(world), t = new THREE.Vector3(), r = new THREE.Quaternion(), s = new THREE.Vector3();
+  local.decompose(t, r, s);
+  return { t, r, s, world };
+}
+export const boneAt = (json, nodeWorld) => new THREE.Vector3().setFromMatrixPosition(nodeWorld).applyQuaternion(frontOf(json).invert());
+
+// Where an object's holder sits inside its bone. o.x, o.y, o.z count from the bone.
 export function placement(json, worlds, bones, o) {
   const bone = worlds[bones[o.bone]];
-  const front = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), isVrm0(json) ? Math.PI : 0);
-  const at = new THREE.Vector3().setFromMatrixPosition(bone).add(new THREE.Vector3(o.x, o.y, o.z).applyQuaternion(front));
-  const turn = front.clone().multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(rad(o.tilt), rad(o.turn), rad(o.roll), 'YXZ')));
-  const local = bone.clone().invert().multiply(new THREE.Matrix4().compose(at, turn, new THREE.Vector3(1, 1, 1)));
+  return placeIn(json, bone, boneAt(json, bone).add(new THREE.Vector3(o.x, o.y, o.z)), new THREE.Quaternion(...o.q));
+}
+// The other way round: reads x, y, z and q from a holder that was dragged.
+export function readPlacement(json, worlds, bones, name, position, quaternion) {
+  const bone = worlds[bones[name]], back = frontOf(json).invert();
   const t = new THREE.Vector3(), r = new THREE.Quaternion(), s = new THREE.Vector3();
-  local.decompose(t, r, s);
-  return { t, r, s };
+  bone.clone().multiply(new THREE.Matrix4().compose(position, quaternion, new THREE.Vector3(1, 1, 1))).decompose(t, r, s);
+  t.applyQuaternion(back).sub(boneAt(json, bone));
+  return { x: t.x, y: t.y, z: t.z, q: back.multiply(r).normalize().toArray() };
 }
