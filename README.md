@@ -28,6 +28,7 @@ There is nothing to build. Any static host works, including GitHub Pages. On you
 | `js/rig.js` | Bones and where objects sit |
 | `js/check.js` | The MEs limits |
 | `js/viewer.js` | Camera, light, tapping on parts |
+| `tools/make_font.py` | Draws the title font, Rem Nouveau, which was made for this site |
 | `vendor/` | three.js and three-vrm, with their licences |
 
 ## What the export does for MEs
