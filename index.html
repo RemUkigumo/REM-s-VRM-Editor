@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>REM's VRM Editor</title>
+<meta name="claude:search" content="A VRM avatar editor that runs in the browser. Drop in an avatar to see it in 3D, give it a looping face animation with blinks, smiles and winks, animate the colour and glow of its parts, attach moving objects, add a song, export it, and check it against the limits of the game MEs. A 3D viewer with a loop timeline and a side panel of controls.">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+</head>
+<body>
+<header>
+  <h1>REM's VRM Editor</h1>
+  <p id="fileName"></p>
+  <button id="openBtn" class="quiet">Open avatar</button>
+  <button id="exportBtn" class="main" disabled>Export</button>
+  <input id="file" type="file" hidden>
+</header>
+
+<main>
+  <section id="stage" aria-label="Avatar in 3D">
+    <canvas id="view"></canvas>
+    <div class="cams" hidden>
+      <button data-cam="face">Face</button><button data-cam="body">Body</button><button data-cam="back">Back</button>
+    </div>
+    <button id="drop">
+      <svg viewBox="0 0 200 200" aria-hidden="true">
+        <path class="hair" d="M28 112C20 50 58 14 100 14s80 36 72 98c-3 26-8 46-16 60H44c-8-14-13-34-16-60Z"/>
+        <path class="skin" d="M46 98c0-34 22-54 54-54s54 20 54 54c0 40-26 68-54 68s-54-28-54-68Z"/>
+        <path class="hair" d="M40 100c4-44 28-62 60-62s56 18 60 62c-14-8-24-20-28-34-6 14-16 22-28 26 4-8 5-14 4-22-14 20-38 30-68 30Z"/>
+        <g class="eye"><ellipse cx="76" cy="112" rx="9" ry="13"/><circle class="shine" cx="79" cy="107" r="3.5"/></g>
+        <g class="eye wink"><ellipse cx="124" cy="112" rx="9" ry="13"/><circle class="shine" cx="127" cy="107" r="3.5"/></g>
+        <path class="mouth" d="M88 138q12 11 24 0"/>
+        <circle class="blush" cx="62" cy="132" r="8"/><circle class="blush" cx="138" cy="132" r="8"/>
+      </svg>
+      <strong>Drop your avatar here</strong>
+      <span>or tap to choose a .vrm file. It stays on your device.</span>
+    </button>
+    <p id="status" role="status" hidden></p>
+  </section>
+
+  <section id="loop" aria-label="Animation loop">
+    <button id="play" aria-label="Pause">Pause</button>
+    <div id="lanes"></div>
+    <output id="clock">0.0 s</output>
+  </section>
+
+  <section id="panel">
+    <nav role="tablist" aria-label="Tools">
+      <button role="tab" data-tab="face">Face</button>
+      <button role="tab" data-tab="colour">Colour</button>
+      <button role="tab" data-tab="objects">Objects</button>
+      <button role="tab" data-tab="music">Music</button>
+      <button role="tab" data-tab="check">Check</button>
+    </nav>
+
+    <div id="tab-face" class="tab">
+      <h2>Face loop</h2>
+      <label class="row">Loop length <select id="length"><option value="8">8 seconds</option><option value="16">16 seconds</option><option value="24" selected>24 seconds</option><option value="32">32 seconds</option></select></label>
+      <div class="card" data-face="blink">
+        <label class="switch"><input type="checkbox" id="blinkOn" checked> <b>Blink</b></label>
+        <label>How often <output></output><input type="range" id="blinkCount" min="1" max="14" value="7"></label>
+        <label>Speed <output></output><input type="range" id="blinkSpeed" min="0.5" max="2" step="0.1" value="1"></label>
+      </div>
+      <div class="card" data-face="smile">
+        <label class="switch"><input type="checkbox" id="smileOn" checked> <b>Smile</b></label>
+        <label class="row">Shape <select id="smileShape"><option value="">Soft smile</option></select></label>
+        <label>Strength <output></output><input type="range" id="smileAmount" min="0.1" max="1" step="0.05" value="0.85"></label>
+        <label>How often <output></output><input type="range" id="smileCount" min="1" max="4" value="2"></label>
+        <label>Stays for <output></output><input type="range" id="smileHold" min="0.5" max="5" step="0.5" value="2.5"></label>
+      </div>
+      <div class="card" data-face="wink">
+        <label class="switch"><input type="checkbox" id="winkOn" checked> <b>Wink</b></label>
+        <label class="row">Shape <select id="winkShape"><option value="winkL">Left eye</option><option value="winkR">Right eye</option></select></label>
+        <label>How often <output></output><input type="range" id="winkCount" min="1" max="4" value="1"></label>
+      </div>
+      <button id="shuffle" class="quiet wide">Shuffle the timing</button>
+    </div>
+
+    <div id="tab-colour" class="tab" hidden>
+      <h2>Colour and glow</h2>
+      <p class="hint" id="partsHint">Tap a part on the avatar, or pick it here.</p>
+      <div id="parts"></div>
+    </div>
+
+    <div id="tab-objects" class="tab" hidden>
+      <h2>Objects</h2>
+      <p class="hint">Add a sword, wings, a pet or anything else saved as .glb. Up to 8.</p>
+      <button id="addObject" class="quiet wide">Add an object</button>
+      <input id="objectFile" type="file" hidden>
+      <div id="objects"></div>
+    </div>
+
+    <div id="tab-music" class="tab" hidden>
+      <h2>Music</h2>
+      <p class="hint" id="oldMusic" hidden>This avatar already has sound inside. A new song replaces it.</p>
+      <button id="addMusic" class="quiet wide">Add a song</button>
+      <input id="musicFile" type="file" hidden>
+      <div id="musicBox" hidden>
+        <p class="name"><b id="musicName"></b></p>
+        <audio id="player" controls loop></audio>
+        <label>Volume <output></output><input type="range" id="volume" min="0.01" max="1" step="0.01" value="0.1"></label>
+        <label>Heard up to <output></output><input type="range" id="range" min="2" max="50" step="1" value="5"></label>
+        <svg class="range" viewBox="0 0 300 130" aria-hidden="true"><circle cx="150" cy="60" r="56"/><circle id="fullRing" cx="150" cy="60" r="12"/><circle class="dot" cx="150" cy="60" r="5"/><text id="rangeText" x="150" y="129"></text></svg>
+        <button id="removeMusic" class="quiet wide remove">Remove the song</button>
+      </div>
+    </div>
+
+    <div id="tab-check" class="tab" hidden>
+      <h2>Ready for MEs?</h2>
+      <p class="hint" id="checkEmpty">Open an avatar to check it.</p>
+      <div id="checks"></div>
+    </div>
+  </section>
+</main>
+<dialog id="done">
+  <h2 id="doneTitle"></h2>
+  <div id="doneChecks"></div>
+  <button id="save" class="main wide">Save the avatar</button>
+  <button id="closeDone" class="quiet wide">Keep editing</button>
+</dialog>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
