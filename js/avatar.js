@@ -29,6 +29,18 @@ export function newLoader() {
   return loader;
 }
 
+// Parts go by the name of their material, so in a world object every name must be there once.
+export function nameMaterials(defs, world) {
+  const names = new Map();
+  defs.forEach((d, i) => {
+    d.name ||= world ? `Material ${i + 1}` : '';
+    if (!world) return;
+    const n = (names.get(d.name) ?? 0) + 1;
+    names.set(d.name, n);
+    if (n > 1) d.name += ` (${n})`;
+  });
+}
+
 export async function loadAvatar(file) {
   const { source, buffer } = await openGlb(await file.arrayBuffer()), { json } = source, world = !json.extensions?.VRMC_vrm && !json.extensions?.VRM;
   if (world && /\.vrm$/i.test(file.name)) throw new Error('This file has no VRM avatar inside.');
@@ -62,15 +74,8 @@ export async function loadAvatar(file) {
 
   // Links between the file and the screen: nodes, and one entry for every primitive.
   const { parser } = gltf, nodes = [], entries = [], editor = new GlbEditor(source), defs = structuredClone(parser.json.materials ?? []);
-  const names = new Map();
-  defs.forEach((d, i) => { // parts go by the name of their material, so every name must be there once
-    d.name ||= world ? `Material ${i + 1}` : '';
-    if (d.emissiveFactor) d.emissiveFactor.length = 3;
-    if (!world) return;
-    const n = (names.get(d.name) ?? 0) + 1;
-    names.set(d.name, n);
-    if (n > 1) d.name += ` (${n})`;
-  });
+  for (const d of defs) if (d.emissiveFactor) d.emissiveFactor.length = 3;
+  nameMaterials(defs, world);
   parser.associations.forEach((a, o) => {
     if (!a) return;
     if (a.nodes !== undefined) nodes[a.nodes] = o;

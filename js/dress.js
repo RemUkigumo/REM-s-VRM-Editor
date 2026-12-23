@@ -81,12 +81,35 @@ export function drawPattern(kind) {
 }
 
 const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+// Several colours in one picture (a look with `tones`): the main colour of the picture becomes the new colour, other colours become the
+// second one, the dark spots a deep shade and the bright ones a light tint. So a drawing with many colours stays one.
+function toner(image, { base, second, deep, light }, average) {
+  const c = canvas(96), g = c.getContext('2d', { willReadFrequently: true }), count = new Float32Array(24);
+  g.drawImage(image, 0, 0, 96, 96);
+  const d = g.getImageData(0, 0, 96, 96).data, [B, S, D, L] = [base, second, deep, light].map(rgb), smooth = (x, a, b) => { x = Math.min(1, Math.max(0, (x - a) / (b - a))); return x * x * (3 - 2 * x); };
+  let hue = 0, strong = 0, all = 0, main = -1;
+  const read = (r, g, b) => { const high = Math.max(r, g, b), k = high - Math.min(r, g, b); strong = high ? k / high * Math.min(1, high / 60) : 0; hue = !k ? 0 : high === r ? ((g - b) / k + 6) % 6 * 4 : high === g ? ((b - r) / k + 2) * 4 : ((r - g) / k + 4) * 4; };
+  for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 100) { read(d[i], d[i + 1], d[i + 2]); all++; if (strong > 0.3) count[Math.floor(hue) % 24]++; }
+  const near = Array.from(count, (n, i) => n + 0.7 * (count[(i + 1) % 24] + count[(i + 23) % 24]));
+  if (count.reduce((n, v) => n + v, 0) > all * 0.12) main = near.indexOf(Math.max(...near)) + 0.5; // -1: a black, white or grey picture
+  const middle = Math.max(average, 0.17); // black clothes stay darker than white ones
+  return (d, i, amount) => {
+    const lum = (0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2]) / 255 / middle;
+    read(d[i], d[i + 1], d[i + 2]);
+    const away = Math.abs(hue - main), other = smooth(strong, 0.2, 0.4) * (main < 0 ? 1 : smooth(Math.min(away, 24 - away), 1.8, 3.4)), dark = 1 - Math.min(1, lum) ** 0.8, over = Math.min(0.96, Math.max(0, (lum - 1.08) * 0.75));
+    const white = main < 0 ? 0 : 0.97 * (1 - smooth(strong, 0.08, 0.24)) * smooth(lum * middle, 0.6, 0.85); // white cuffs and collars stay light
+    for (let k = 0; k < 3; k++) { let v = B[k] + (S[k] - B[k]) * other; v += (D[k] - v) * dark; v += (L[k] - v) * Math.max(over, white); d[i + k] += (v - d[i + k]) * amount; }
+  };
+}
 // The part's own picture, recoloured, cut to a painted area, or with painted areas cut out of it.
-function bake(image, { mask, cuts, colour, amount, flat, average, max }) {
+function bake(image, { mask, cuts, colour, amount, flat, average, max, tones }) {
   const size = Math.min(max, Math.max(image?.width ?? 0, mask || cuts.length ? MASK : 64)), c = canvas(size), g = c.getContext('2d', { willReadFrequently: true });
   if (image) g.drawImage(image, 0, 0, size, size); else { g.fillStyle = '#fff'; g.fillRect(0, 0, size, size); }
   const pixels = g.getImageData(0, 0, size, size), d = pixels.data;
-  if (amount) {
+  if (amount && tones && image && !flat) {
+    const tone = toner(image, { base: colour, ...tones }, average);
+    for (let i = 0; i < d.length; i += 4) tone(d, i, amount);
+  } else if (amount) {
     const to = rgb(colour);
     for (let i = 0; i < d.length; i += 4) {
       // Keep the shading of the picture: darker spots get a darker shade of the new colour.
@@ -173,15 +196,26 @@ export function dress(source, look, ctx) {
   }
   if (cutting || look.amount && pbr.baseColorTexture) {
     const was = pbr.baseColorTexture, amount = pbr.baseColorTexture ? look.amount : 0;
+    const tones = look.tones?.base === look.colour && look.tones; // another colour picked by hand ends them
     const image = ctx.sticker?.canvas ?? (was && ctx.image(was.index));
-    const index = ctx.texture(['bake', was?.index, look.colour, amount, look.flat, ctx.average, ctx.maskKey, ctx.max].join(),
-      () => bake(image, { mask: ctx.mask, cuts: ctx.cuts, colour: look.colour, amount, flat: look.flat, average: ctx.average, max: ctx.max }), { alpha: needsAlpha, clamp: !!ctx.sticker });
+    const index = ctx.texture(['bake', was?.index, look.colour, amount, look.flat, ctx.average, ctx.maskKey, ctx.max, tones && Object.values(tones)].join(),
+      () => bake(image, { mask: ctx.mask, cuts: ctx.cuts, colour: look.colour, amount, flat: look.flat, average: ctx.average, max: ctx.max, tones }), { alpha: needsAlpha, clamp: !!ctx.sticker });
     pbr.baseColorTexture = { ...was, index };
     if (amount) for (let k = 0; k < 3; k++) base[k] = mix(base[k], 1, amount);
     const shade = ext.VRMC_materials_mtoon;
     if (shade && (amount || ctx.sticker)) { shade.shadeMultiplyTexture = structuredClone(pbr.baseColorTexture); }
     if (cutting && (def.alphaMode ?? 'OPAQUE') === 'OPAQUE') def.alphaMode = 'MASK';
     if (def.alphaMode === 'MASK') def.alphaCutoff ??= 0.5;
+  }
+
+  // Painted lamp light (lights.js) is a glow that stays under a new colour, in the colour that the surface has now. Glass takes none.
+  const tint = def.extras?.painted_light;
+  if (tint && lights) delete def.extras.painted_light;
+  else if (tint && (look.amount || look.glass)) {
+    const to = linear(look.colour), now = tint.map((c, k) => mix(c, to[k], look.amount)), factor = now.map((c, k) => (0.12 + 0.88 * c) / (0.12 + 0.88 * tint[k]) * (1 - (look.shade === 'pbr' ? look.glass : 0))), top = Math.max(1, ...factor);
+    def.emissiveFactor = factor.map(v => v / top);
+    if (top > 1) ext.KHR_materials_emissive_strength = { emissiveStrength: top };
+    def.extras.painted_light = now;
   }
 
   if (lights) {

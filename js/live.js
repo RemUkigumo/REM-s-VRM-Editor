@@ -4,7 +4,8 @@ import { split, build, pieceMovers, lookOf, moving, isOver, holesIn, isTouched, 
 import { dress } from './dress.js';
 import { restPose, unpackMask, MASK } from './geometry.js';
 import { frontOf } from './rig.js';
-import { motionAt } from './loop.js';
+import { motionAt, swayAt } from './loop.js';
+import { allMoving, isFree, movedShapes, worldMovers } from './movers.js';
 import { pictureNow, readPicture } from './sticker.js';
 
 const NAMES = { POSITION: 'position', NORMAL: 'normal', TANGENT: 'tangent', TEXCOORD_0: 'uv', TEXCOORD_1: 'uv1', TEXCOORD_2: 'uv2', TEXCOORD_3: 'uv3', COLOR_0: 'color', JOINTS_0: 'skinIndex', WEIGHTS_0: 'skinWeight' };
@@ -41,9 +42,9 @@ export class Live {
       let shape = this.shapes.get(key);
       if (shape?.sign !== sign) {
         shape?.meshes.forEach(x => { x.mesh.removeFromParent(); x.mesh.geometry.dispose(); });
-        shape = { sign, meshes: items ? items.map(i => ({ target: i.target, mesh: this.make(entry, i, key) })) : [] };
+        shape = { sign, meshes: items ? items.flatMap(i => [this.make(entry, i, key)].flat().map(mesh => ({ target: i.target, mesh }))) : [] };
         this.shapes.set(key, shape);
-        entry.mesh.visible = !items;
+        entry.mesh.layers.mask = items ? 0 : 1; // `visible` would also hide what hangs below it, such as its own moving pieces
       }
       for (const { target, mesh } of items ? shape.meshes : [{ target: entry.part, mesh: entry.mesh }]) {
         const id = `${target}|${entry.material}`;
@@ -69,7 +70,7 @@ export class Live {
         }
         this.looks.set(id, ready);
         for (const { mesh } of w.meshes) mesh.material = ready.material;
-        if (old?.sign) old.material.dispose();
+        if (old?.sign) { for (const m of [old.material].flat()) for (const t of Object.values(m)) if (t?.isCanvasTexture) t.dispose(); old.material.dispose(); }
       }
       for (const { mesh } of w.meshes) {
         mesh.material = ready.material;
@@ -80,7 +81,15 @@ export class Live {
     }
     for (const id of this.looks.keys()) if (!wanted.has(id)) { const l = this.looks.get(id); if (l.sign) l.material.dispose(); this.looks.delete(id); }
     this.anims = anims;
+    this.forget();
     this.onchange?.();
+  }
+  forget() { // recoloured pictures that no look uses any more; trying many colours would fill the memory
+    const used = JSON.stringify([...this.looks.values()].map(l => l.def));
+    for (const [key, i] of this.pictures) if (key.startsWith('bake') && !new RegExp(`"index":${i}\\b`).test(used)) {
+      const { cache } = this.avatar.parser;
+      cache.get(`texture:${i}`)?.then(t => t.dispose()); cache.remove(`texture:${i}`); this.pictures.delete(key);
+    }
   }
   seedsOf(doc, id) { const k = doc.picks.find(k => k.id === id); return k && (k.kind === 'sticker' ? [k.at, k.normal, k.size, k.turn, k.flip, k.all] : k.seeds ?? k.mask); }
   context(doc, w, paint, holes) {
@@ -117,7 +126,7 @@ export class Live {
     avatar.small ??= [];
     const S = 256, d = avatar.small[i] ??= (() => { const c = Object.assign(document.createElement('canvas'), { width: S, height: S }), g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(image, 0, 0, S, S); return g.getImageData(0, 0, S, S).data; })();
     let sum = 0, n = 0;
-    for (const { m, p } of w.meshes) {
+    for (const { m, p } of avatar.world ? new Map(w.meshes.map(x => [`${x.m}/${x.p}`, x])).values() : w.meshes) { // one shape can stand on many movers
       const uv = pictureUv(avatar, m, p), { index } = primData(avatar, m, p), wrap = x => Math.floor((x - Math.floor(x)) * S);
       for (let k = 0; k < index.length; k += 3) {
         const [a, b, c] = [index[k] * 2, index[k + 1] * 2, index[k + 2] * 2], at = (wrap((uv[a + 1] + uv[b + 1] + uv[c + 1]) / 3) * S + wrap((uv[a] + uv[b] + uv[c]) / 3)) * 4;
@@ -129,7 +138,9 @@ export class Live {
 
   /* ---------- shapes ---------- */
   make(entry, item, key) {
-    const { avatar } = this, data = build(avatar, entry.m, entry.p, item, avatar.glance?.get(key)), move = moving(item.pick) && this.movers.get(item.pick.id);
+    const { avatar } = this, move = moving(item.pick) && this.movers.get(item.pick.id);
+    if (move?.free) return this.makeMoving(entry, item, move);
+    const data = build(avatar, entry.m, entry.p, item, avatar.glance?.get(key));
     const like = entry.mesh;
     if (!move) {
       const mesh = like.isSkinnedMesh ? new THREE.SkinnedMesh(toGeometry(data)) : new THREE.Mesh(toGeometry(data));
@@ -151,6 +162,13 @@ export class Live {
     mesh.bind(move.skeleton, new THREE.Matrix4());
     return this.join(mesh, like, like.parent, item, data.from);
   }
+  makeMoving(entry, item, move) { // one mesh for every group
+    return movedShapes(this.avatar, entry.m, entry.p, item, move.list).map(({ mover, data }) => {
+      const n = move.nodes[mover.i], mesh = n.skeleton ? new THREE.SkinnedMesh(toGeometry(data)) : new THREE.Mesh(toGeometry(data));
+      if (n.skeleton) mesh.bind(n.skeleton, new THREE.Matrix4());
+      return this.join(mesh, { renderOrder: entry.mesh.renderOrder }, n.skeleton ? this.avatar.vrm.scene : n.mover, item, data.from);
+    });
+  }
   join(mesh, like, parent, item, from) {
     if (like.morphTargetInfluences) { mesh.morphTargetInfluences = like.morphTargetInfluences; mesh.morphTargetDictionary = like.morphTargetDictionary; }
     mesh.frustumCulled = false;
@@ -160,9 +178,10 @@ export class Live {
     return mesh;
   }
   syncMovers(doc) {
-    const list = doc.picks.filter(moving), { avatar } = this;
+    const { avatar } = this, list = allMoving(avatar, doc);
     for (const [id, m] of this.movers) if (!list.some(k => k.id === id)) { m.nodes.forEach(n => n.holder.removeFromParent()); this.movers.delete(id); }
     for (const pick of list) {
+      if (isFree(avatar, pick)) { this.syncFree(doc, pick); continue; }
       const sign = JSON.stringify([pick.seeds, pick.motion === 'flap' && pick.axis]), old = this.movers.get(pick.id);
       if (old) old.pick = pick;
       if (old?.sign === sign) continue;
@@ -180,6 +199,23 @@ export class Live {
     }
   }
 
+  syncFree(doc, pick) { // in a world object
+    const { avatar } = this, list = worldMovers(avatar, doc, pick), old = this.movers.get(pick.id);
+    if (old) old.pick = pick;
+    if (old?.list === list) return;
+    old?.nodes.forEach(n => n.holder.removeFromParent());
+    const nodes = list.map(x => {
+      const holder = new THREE.Group(), chain = [];
+      holder.position.copy(x.place.t); holder.quaternion.copy(x.place.r); holder.scale.copy(x.place.s);
+      for (let k = 0; k < (x.sway?.joints ?? 1); k++) { const b = new THREE.Bone(); if (k) b.position.y = x.sway.step; (chain.at(-1) ?? holder).add(b); chain.push(b); }
+      (x.parent === null ? avatar.vrm.scene : avatar.nodes[x.parent]).add(holder);
+      const skeleton = x.sway && new THREE.Skeleton([holder, ...chain], [0, ...chain.keys()].map(k => x.place.world.clone().multiply(new THREE.Matrix4().makeTranslation(0, k * x.sway.step, 0)).invert()));
+      return { holder, mover: chain[0], chain, skeleton };
+    });
+    this.movers.set(pick.id, { pick, list, nodes, free: true });
+    for (const e of avatar.entries) if (e.part === pick.part) { const s = this.shapes.get(`${e.m}/${e.p}`); if (s?.meshes.length) s.sign = null; }
+  }
+
   /* ---------- every frame ---------- */
   animate(t, loop) {
     for (const { material: m, anims } of this.anims) for (const a of anims) {
@@ -190,6 +226,7 @@ export class Live {
       else if (a.path.endsWith('rotation')) m.emissiveMap.rotation = v[0];
     }
     for (const { pick, list, nodes } of this.movers.values()) list.forEach((x, i) => {
+      if (x.sway) return nodes[i].chain.forEach((b, k) => b.quaternion.fromArray(swayAt(pick, t, loop, x, k, this.beat)));
       const m = motionAt(pick, t, loop, x, this.beat), n = nodes[i].mover;
       n.position.fromArray(m.t); n.quaternion.fromArray(m.r); n.scale.setScalar(m.s);
     });

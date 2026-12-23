@@ -1,14 +1,17 @@
 import * as THREE from 'three';
 import { loadAvatar } from './avatar.js';
 import { VRMUtils } from '../vendor/three-vrm.module.min.js';
-import { FACES, KINDS, MOTIONS, cyclesFor, faceAt, lengthOf, roundsOf, schedule } from './loop.js';
+import { FACES, KINDS, MOTIONS, steadyOnly, cyclesFor, faceAt, lengthOf, roundsOf, schedule } from './loop.js';
 import { exportAvatar, roundsIn } from './export.js';
+import { readGlb } from './glb.js';
 import { frontOf, readPlacement } from './rig.js';
 import { checkAvatar } from './check.js';
+import { fixButton } from './audit.js';
 import { Viewer } from './viewer.js';
 import { Live } from './live.js';
 import { Props, lighten, loadModel, objectTriangles } from './props.js';
 import { playsOwn } from './objects.js';
+import { orbitControls, startOrbit } from './companions.js';
 import { PATTERNS, PRESETS, newLook, newPattern } from './dress.js';
 import { SWARMS, MOST, newSwarm } from './particles.js';
 import { hairOf, showHair } from './hair.js';
@@ -23,13 +26,20 @@ import { listen } from './beat.js';
 import { readPicture } from './sticker.js';
 import { setupClip } from './clip.js';
 import { setupHelp } from './help.js';
+import { features } from './features.js';
+import { moveControls } from './move.js';
+import { countBones } from './bones.js';
+import { moveBody } from './physics.js';
+import { baseKey, finishFile, makeBase, movePicks } from './base.js';
 import { $, button, chips, choose, cm, colour, el, group, percent, secs, slider, toggle, whole } from './ui.js';
 
-const VERSION = '3.0';
+const VERSION = '4.0';
+const redraw = Object.fromEntries(['face', 'look', 'objects', 'extras', 'music', 'place', 'check'].map(tab => [tab, () => pages[tab]()]));
 /* ---------- the document: everything that can be undone and saved ---------- */
 const mood = (on, more) => ({ on, count: 1, hold: 2, amount: 0.8, shape: '', ...more });
 const blank = () => ({ version: 2, loop: 24, seed: 5, events: [], looks: {}, picks: [], objects: [], music: null, swarms: [], hair: { soft: 0, keepOut: false, free: false }, shrink: 0,
-  face: { blink: { on: true, count: 7, speed: 1 }, smile: mood(true, { count: 2, hold: 2.5, amount: 0.85 }), wink: { on: true, count: 1, shape: '' }, sad: mood(false), angry: mood(false), surprised: mood(false, { hold: 1.2 }), glance: { on: false, count: 2, hold: 0.9, amount: 1 } } });
+  face: { blink: { on: true, count: 7, speed: 1 }, smile: mood(true, { count: 2, hold: 2.5, amount: 0.85 }), wink: { on: true, count: 1, shape: '' }, sad: mood(false), angry: mood(false), surprised: mood(false, { hold: 1.2 }), glance: { on: false, count: 2, hold: 0.9, amount: 1 } }, ...ownSettings() });
+function ownSettings() { return Object.fromEntries(features.filter(f => f.blank).map(f => [f.id, f.blank()])); }
 
 const state = { doc: blank(), files: new Map(), models: new Map(), avatar: null, live: null, time: 0, playing: true, open: null, openObject: null, openEvent: null, tab: 'face',
   tool: { kind: 'part', size: 0.03, erase: false, near: 0.25, joined: false }, project: null, past: [], future: [] };
@@ -42,6 +52,7 @@ const breath = () => new Promise(r => setTimeout(r, 30)); // lets a message show
 
 // Brings the screen in step with the document. Cheap when nothing changed.
 async function sync() {
+  while (outdated()) await rebase();
   const { avatar, live, doc } = state;
   if (!avatar) return;
   if (avatar.shrunk !== doc.shrink) await shrinkAvatar(doc.shrink);
@@ -53,6 +64,7 @@ async function sync() {
   const hair = JSON.stringify(doc.hair);
   if (avatar.hairShown !== hair) { showHair(avatar, doc.hair); avatar.hairShown = hair; }
   await live.sync(doc);
+  for (const f of features) await f.sync?.(app);
   holdObject();
 }
 // One undo step.
@@ -70,7 +82,7 @@ async function step(from, to) {
   state[to].push(kept); kept = state[from].pop();
   state.doc = JSON.parse(kept);
   steps(); saveSoon(); fixOpen(); drawAll(); loadSong();
-  await sync(); drawChecks();
+  await sync(); redraw.check();
 }
 const undo = () => step('past', 'future'), redo = () => step('future', 'past');
 $('undo').onclick = undo; $('redo').onclick = redo;
@@ -81,7 +93,7 @@ function fixOpen() { // things that no longer exist cannot stay selected
   state.openEvent = null;
 }
 // Runs a change, then redraws and remembers it.
-function act(change, draw) { change(); draw?.(); drawLanes(); sync().then(drawChecks); commit(); }
+function act(change, draw) { change(); draw?.(); drawLanes(); sync().then(redraw.check); commit(); }
 $('panel').addEventListener('change', () => commit());
 let committing; // a redrawn panel can swallow the 'change' event, so a pause counts too
 $('panel').addEventListener('input', () => { sync(); drawLanes(); clearTimeout(committing); committing = setTimeout(commit, 700); });
@@ -95,8 +107,9 @@ async function open(file, saved) {
   try {
     const next = await loadAvatar(file);
     if (!saved && !await agree(next)) { VRMUtils.deepDispose(next.vrm.scene); return say(''); }
-    if (state.avatar) { props.clear(); state.live.dispose(); viewer.remove(state.avatar.vrm); VRMUtils.deepDispose(state.avatar.vrm.scene); }
-    Object.assign(state, { avatar: next, doc: saved?.doc ?? blank(), files: saved?.files ?? new Map(), models: new Map(), open: null, openObject: null, openEvent: null, time: 0, past: [], future: [] });
+    next.base = 'avatar';
+    takeDown();
+    Object.assign(state, { avatar: next, doc: saved ? { ...ownSettings(), ...saved.doc } : blank(), files: saved?.files ?? new Map(), models: new Map(), open: null, openObject: null, openEvent: null, time: 0, past: [], future: [] });
     state.files.set('avatar', file);
     state.project = saved?.id ?? `p${Date.now()}`;
     state.live = new Live(next, state.files);
@@ -104,19 +117,58 @@ async function open(file, saved) {
     for (const o of [...state.doc.objects]) state.models.set(o.id, await loadModel(await state.files.get(o.file).arrayBuffer()));
     if (!saved) startFace();
     viewer.show(next);
+    for (const f of features) f.opened?.(app);
     document.body.classList.toggle('world', next.world);
-    if (next.world && state.tab === 'objects' || !saved) setTab(next.world ? 'look' : 'face');
+    if (next.world ? state.tab === 'objects' : state.tab === 'place' || !saved) setTab(next.world ? 'look' : 'face');
     document.querySelector('[data-tab=face]').textContent = next.world ? 'Loop' : 'Face';
     state.tall = viewer.box.max.y - viewer.box.min.y;
     setCam('face');
     $('fileName').textContent = file.name; $('drop').hidden = $('start').hidden = true; document.body.classList.add('open');
-    kept = ''; drawAll(); loadSong(); await sync(); drawChecks(); commit();
+    kept = ''; drawAll(); loadSong(); await sync(); redraw.check(); commit();
     $('exportBtn').disabled = false;
     say('');
   } catch (e) {
     console.error(e);
     say(`Could not open ${file.name}. ${e.message}`);
   }
+}
+function takeDown() {
+  if (!state.avatar) return;
+  for (const f of features) f.closed?.(app);
+  props.clear(); state.live.dispose(); viewer.remove(state.avatar.vrm); VRMUtils.deepDispose(state.avatar.vrm.scene);
+}
+// Swaps the file below the document, after a tool changed the file itself. The camera and the selection stay.
+const outdated = () => { const { avatar, doc } = state, key = avatar && baseKey(doc); return !!avatar && avatar.base !== key && avatar.failed !== key; };
+let rebasing;
+function rebase() {
+  return rebasing ??= (async () => {
+    let fine = true;
+    try {
+      while (outdated()) {
+        const { project } = state, before = state.avatar, key = baseKey(state.doc), wanted = () => state.project === project && state.avatar === before && baseKey(state.doc) === key;
+        try {
+          const made = await makeBase(app, state.doc, wanted);
+          if (!made || !wanted()) continue; // undone, changed again, or another file was opened meanwhile
+          const next = await loadAvatar(made.file);
+          Object.assign(next, { base: made.name, name: before.name });
+          if (wanted()) await movePicks(app, state.doc, before, next);
+          if (!wanted()) { VRMUtils.deepDispose(next.vrm.scene); continue; }
+          const { doc } = state, { shot, camera, controls } = viewer, eye = camera.position.clone(), target = controls.target.clone();
+          takeDown();
+          Object.assign(state, { avatar: next, live: new Live(next, state.files) });
+          viewer.show(next);
+          camera.position.copy(eye); controls.target.copy(target); controls.update(); viewer.shot = shot;
+          fixOpen();
+          for (const f of features) f.opened?.(app);
+          if (kept) kept = JSON.stringify({ ...JSON.parse(kept), base: doc.base, picks: doc.picks }); // the moved corners are no undo step of their own
+          drawAll(); fine = true;
+        } catch (e) { // without the note the same step would fail again and again
+          console.error(e); lastErrors.push(`Step: ${e.message}`);
+          if (wanted()) { say(`That did not work. ${e.message}`); fine = false; before.failed = key; await movePicks(app, state.doc, before, before); }
+        }
+      }
+    } finally { rebasing = null; if (fine) say(''); }
+  })();
 }
 // The maker's rules, and that the visitor is responsible.
 function agree(avatar) {
@@ -149,13 +201,13 @@ function saveSoon() { clearTimeout(saving); saving = setTimeout(save, 1200); }
 const written = new WeakSet(); // files that are already stored
 async function save() {
   if (!state.avatar) return;
-  const { project: id, doc, files } = state, used = new Set(['avatar', ...doc.objects.map(o => o.file), ...doc.picks.map(p => p.mask ?? p.picture), doc.music?.file]);
+  const { project: id, doc, files } = state, used = new Set(['avatar', ...doc.objects.map(o => o.file), ...doc.picks.map(p => p.mask ?? p.picture), doc.music?.file, state.avatar.base, ...features.flatMap(f => f.files?.(doc) ?? [])]);
   const fresh = [...files].filter(([name, f]) => used.has(name) && !(written.has(f) && f.project === id));
   try {
     viewer.draw();
     const c = Object.assign(document.createElement('canvas'), { width: 120, height: 120 }), v = $('view'), s = Math.min(v.width, v.height);
     c.getContext('2d').drawImage(v, (v.width - s) / 2, (v.height - s) / 2, s, s, 0, 0, 120, 120);
-    await saveProject({ id, name: state.avatar.name, changed: Date.now(), doc, picture: c.toDataURL('image/jpeg', 0.8) }, fresh);
+    await saveProject({ id, name: state.avatar.name, changed: Date.now(), doc, picture: c.toDataURL('image/jpeg', 0.8) }, fresh, used);
     for (const [, f] of fresh) { written.add(f); f.project = id; }
     $('saved').textContent = 'Saved on this device';
   } catch (e) { console.warn('Not saved', e); $('saved').textContent = 'Saving is off in this browser'; }
@@ -176,7 +228,8 @@ async function drawProjects() {
 }
 
 /* ---------- tabs and camera ---------- */
-const pages = { face: drawFace, look: drawLook, objects: drawObjects, extras: drawExtras, music: drawMusic, check: drawChecks };
+const pages = Object.fromEntries(Object.entries({ face: drawFace, look: drawLook, objects: drawObjects, extras: drawExtras, music: drawMusic, place: drawPlace, check: drawChecks }).map(([tab, draw]) => [tab, () => { draw(); if (state.avatar) for (const f of features) f.draw?.[tab]?.(app, $(`tab-${tab}`)); }]));
+function drawPlace() { $('tab-place').replaceChildren(el('h2', { textContent: 'In the world' }), ...(state.avatar ? [] : [el('p', { className: 'hint', textContent: 'Open an object first.' })])); }
 function setTab(tab) {
   state.tab = tab;
   for (const b of document.querySelectorAll('[data-tab]')) {
@@ -226,7 +279,7 @@ function drawFace() {
   const redo = kinds => { doc.events = schedule(face, doc.loop, doc.seed, doc.events, kinds); state.openEvent = null; drawLanes(); };
   const cards = KINDS.map(kind => {
     const f = face[kind], info = FACES[kind], can = canDo(kind), card = el('div', { className: 'card' });
-    card.append(toggle(info.label, f.on && can, on => { f.on = on; redo([kind]); drawFace(); }, true));
+    card.append(toggle(info.label, f.on && can, on => { f.on = on; redo([kind]); redraw.face(); }, true));
     card.querySelector('input').disabled = !can;
     if (!can) card.append(el('p', { className: 'missing', textContent: kind === 'glance' ? 'The irises of this avatar cannot be told apart.' : 'This avatar has no shape for it.' }));
     if (!f.on || !can) return card;
@@ -330,16 +383,16 @@ function drawLook() {
   const { doc, avatar, tool } = state, box = $('tab-look');
   box.replaceChildren(el('h2', { textContent: 'Colour and material' }));
   if (!avatar) return box.append(el('p', { className: 'hint', textContent: 'Open an avatar first.' }));
-  box.append(el('p', { className: 'small', textContent: 'Select by' }), chips(tool.kind, TOOLS, kind => { tool.kind = kind; drawLook(); setTab('look'); }, { columns: 5 }), el('p', { className: 'hint', textContent: HINTS[tool.kind] }));
+  box.append(el('p', { className: 'small', textContent: 'Select by' }), chips(tool.kind, TOOLS, kind => { tool.kind = kind; redraw.look(); setTab('look'); }, { columns: 5 }), el('p', { className: 'hint', textContent: HINTS[tool.kind] }));
   const paint = tool.kind === 'brush' || tool.kind === 'colour';
   if (tool.kind === 'brush') box.append(slider('Brush size', tool.size, [0.005, 0.12, 0.005], v => length(v * unit()), v => { tool.size = v; }));
   if (tool.kind === 'sticker') box.append(button('Add a picture', () => $('stickerFile').click()));
   if (tool.kind === 'colour') box.append(slider('How close the colour must be', 1 - tool.near, [0, 1, 0.05], percent, v => { tool.near = 1 - v; }), toggle('Only where it is joined together', tool.joined, v => { tool.joined = v; }));
   if (paint) box.append(toggle('Erase', tool.erase, v => { tool.erase = v; }));
-  if (tool.kind !== 'part' && tool.kind !== 'sticker' && pickOf(state.open)?.kind === (paint ? 'paint' : 'piece')) box.append(button('Start a new selection', () => { state.open = null; drawLook(); }));
+  if (tool.kind !== 'part' && tool.kind !== 'sticker' && pickOf(state.open)?.kind === (paint ? 'paint' : 'piece')) box.append(button('Start a new selection', () => { state.open = null; redraw.look(); }));
   const row = (id, label, picture) => {
     const on = state.open === id, look = doc.looks[id];
-    const head = el('button', { onclick: () => { state.open = on ? null : id; if (!on && id !== '*') state.live.mark(id); drawLook(); } }, picture, el('b', { textContent: label }), el('em', { textContent: look && look.preset !== 'original' ? PRESETS[look.preset].label : look ? 'Changed' : '' }));
+    const head = el('button', { onclick: () => { state.open = on ? null : id; if (!on && id !== '*') state.live.mark(id); redraw.look(); } }, picture, el('b', { textContent: label }), el('em', { textContent: look && look.preset !== 'original' ? PRESETS[look.preset].label : look ? 'Changed' : '' }));
     head.setAttribute('aria-expanded', on);
     const part = el('div', { className: `part${on ? ' open' : ''}` }, head);
     part.dataset.target = id;
@@ -361,11 +414,11 @@ function lookEditor(id) {
   const { doc } = state, pick = pickOf(id), look = lookOf(doc, id) ?? newLook(), box = el('div', { className: 'edit' });
   // The first change gives the part a look of its own.
   const set = change => { doc.looks[id] ??= structuredClone(look); change(doc.looks[id]); };
-  const turn = change => act(() => set(change), drawLook);
+  const turn = change => act(() => set(change), redraw.look);
   if (pick) box.append(el('label', { className: 'row' }, 'Name', el('input', { value: pick.name, maxLength: 30, oninput: e => { pick.name = e.target.value; } })));
   if (pick?.kind === 'sticker') box.append(...stickerControls(pick));
 
-  const mats = chips(look.preset, Object.fromEntries(Object.entries(PRESETS).map(([k, p]) => [k, p.label])), k => act(() => { doc.looks[id] = newLook(k, doc.looks[id] ?? look); }, drawLook), { columns: 5, className: 'mats' });
+  const mats = chips(look.preset, Object.fromEntries(Object.entries(PRESETS).map(([k, p]) => [k, p.label])), k => act(() => { doc.looks[id] = newLook(k, doc.looks[id] ?? look); }, redraw.look), { columns: 5, className: 'mats' });
   const knob = (label, key, fallback) => slider(label, look[key] ?? fallback, [0, 1, 0.01], percent, v => set(l => { l[key] = v; }));
   const materials = [mats];
   if (look.shade === 'pbr') materials.push(knob('Metallic', 'metal', 0), knob('Roughness', 'rough', 0.85), knob('Shiny coat', 'coat', 0), knob('See-through glass', 'glass', 0), knob('Velvet', 'sheen', 0));
@@ -391,21 +444,23 @@ function lookEditor(id) {
     moves.push(slider('Strength', e.strength, [0.1, 1, 0.05], percent, v => edit(x => { x.strength = v; })), ...timing(e, change => turn(l => change(l.effect)), () => slider('One pulse takes', e.seconds, [1, 12, 0.5], secs, v => edit(x => { x.seconds = v; }))));
   }
   box.append(group('Material', ...materials), group('Colour', ...paint), group('Glow and patterns', ...glow), group('Pulse over time', ...moves));
-  if (pick?.kind === 'piece') box.append(group('Movement', ...motionControls(pick, drawLook)));
-  if (doc.looks[id] && !pick) box.append(button('Back to the original look', () => act(() => { delete doc.looks[id]; }, drawLook)));
+  if (state.avatar.world ? id !== '*' && !isOver(pick) : pick?.kind === 'piece') box.append(group('Movement', ...moveControls(app, id, timing) ?? motionControls(pick, redraw.look)));
+  if (doc.looks[id] && !pick) box.append(button('Back to the original look', () => act(() => { delete doc.looks[id]; }, redraw.look)));
   if (pick) box.append(button('Remove this selection', () => act(() => {
     const gone = new Set([id, ...doc.picks.filter(k => k.on === id).map(k => k.id)]); // areas painted on it go with it
     doc.picks = doc.picks.filter(k => !gone.has(k.id)); for (const g of gone) delete doc.looks[g]; state.open = null;
-  }, drawLook), 'quiet wide remove'));
+  }, redraw.look), 'quiet wide remove'));
   return box;
 }
 function motionControls(o, redraw) {
-  const list = [chips(o.motion, MOTIONS, m => act(() => { o.motion = m; if (m === 'flap' && o.seconds > 3) o.seconds = 1.5; }, redraw), { columns: 3 })];
+  const { orbit, alive, ...others } = MOTIONS; // only for companions of an avatar
+  const list = [chips(o.motion, o.kind || state.avatar.world ? others : MOTIONS, m => act(() => { o.motion = m; if (m === 'flap' && o.seconds > 3) o.seconds = 1.5; if (m === 'alive') o.seconds = 7; if (m === 'orbit') startOrbit(app, o); }, redraw), { columns: 3 })];
+  if (o.motion === 'orbit') return [...list, ...orbitControls(app, o, redraw)];
   if (o.motion === 'still') return list;
   if (o.motion === 'flap') list.push(choose('Wings beat', o.axis ?? 'y', [['y', 'Open and close'], ['z', 'Up and down']], v => { o.axis = v; }));
   if (o.motion !== 'spin') list.push(slider('How much', o.amount, [0.05, 1, 0.05], percent, v => { o.amount = v; }));
   const steady = () => slider(o.motion === 'flap' ? 'One beat takes' : 'One round takes', o.seconds, [0.5, 24, 0.5], secs, v => { o.seconds = v; });
-  list.push(...o.motion === 'spin' ? [steady()] : timing(o, change => act(() => change(o), redraw), steady));
+  list.push(...steadyOnly(o) ? [steady()] : timing(o, change => act(() => change(o), redraw), steady));
   return list;
 }
 
@@ -442,7 +497,7 @@ async function addSticker(file) {
       doc.picks.push(pick);
       doc.looks[pick.id] = { ...newLook(), glowColour: '#ffffff' };
       state.open = pick.id;
-    }, drawLook);
+    }, redraw.look);
     say(''); showOpen();
   } catch (e) { console.error(e); say(`Could not use ${file.name}. ${e.message}`); }
 }
@@ -467,7 +522,7 @@ function stickerImage(k) {
 const stickerControls = k => [
   slider('Size', k.size, [0.01, 0.8, 0.005].map(v => v * unit()), length, v => { k.size = v; }), slider('Turn', k.turn, [-180, 180, 1], v => `${v}°`, v => { k.turn = v; }),
   toggle('Cover all parts below it', k.all, v => { k.all = v; }), toggle('Mirror it', k.flip, v => { k.flip = v; }), toggle('Remove a plain background', k.cutout, v => { k.cutout = v; }),
-  button('Copy this sticker', () => act(() => { const { doc } = state, id = newId('s'); doc.picks.push({ ...structuredClone(k), id, at: [k.at[0], k.at[1] - k.size * 0.6, k.at[2]] }); doc.looks[id] = structuredClone(doc.looks[k.id]); state.open = id; }, drawLook)),
+  button('Copy this sticker', () => act(() => { const { doc } = state, id = newId('s'); doc.picks.push({ ...structuredClone(k), id, at: [k.at[0], k.at[1] - k.size * 0.6, k.at[2]] }); doc.looks[id] = structuredClone(doc.looks[k.id]); state.open = id; }, redraw.look)),
 ];
 
 /* ---------- look: on the avatar ---------- */
@@ -486,7 +541,7 @@ const baseOf = target => { const k = pickOf(target); return isOver(k) ? k.on : t
 
 function tapPart(hit) {
   state.open = hit.target;
-  state.live.mark(hit.target); drawLook(); showOpen();
+  state.live.mark(hit.target); redraw.look(); showOpen();
 }
 function tapPiece(hit) {
   const { live, avatar } = state, base = baseOf(hit.target), known = pickOf(base), current = openPick('piece');
@@ -498,8 +553,8 @@ function tapPiece(hit) {
       current.seeds = current.seeds.filter(s => !same(s));
       if (!current.seeds.length) { state.doc.picks.splice(state.doc.picks.indexOf(current), 1); delete state.doc.looks[current.id]; state.open = null; }
     } else if (current?.part === part) current.seeds.push(seed);
-    else newPick('piece', hit, part, { seeds: [seed], motion: 'still', amount: 0.4, seconds: 4 });
-  }, drawLook);
+    else newPick('piece', hit, part, { seeds: [seed], motion: 'still', amount: 0.4, seconds: 4, ...avatar.world && { each: 'all' } });
+  }, redraw.look);
   live.sync(state.doc).then(() => { if (state.open) live.mark(state.open); }); showOpen();
 }
 function showOpen() { document.querySelector(`[data-target="${CSS.escape(state.open ?? '')}"]`)?.scrollIntoView({ block: 'nearest' }); }
@@ -527,13 +582,13 @@ function endPaint(mask, mine, hit, base) {
   const { files, doc, live } = state, runs = packMask(mask), name = `mask${Date.now().toString(36)}${nextId++}`;
   if (runs.length === 2 && !runs[1] && !mine) return;
   files.set(name, runs);
-  act(() => { const pick = mine ?? newPick('paint', hit, base, {}); pick.mask = name; }, drawLook);
+  act(() => { const pick = mine ?? newPick('paint', hit, base, {}); pick.mask = name; }, redraw.look);
   live.sync(doc).then(() => live.mark(state.open)); showOpen();
 }
 
 /* ---------- pointer on the stage ---------- */
 const view = $('view'), touches = new Set();
-let down = null, moveObject = null, moveSticky = null;
+let down = null, moveObject = null, moveSticky = null, taker = null;
 view.addEventListener('pointerdown', e => {
   touches.add(e.pointerId);
   if (touches.size > 1 && stroke) { state.live.unmark(stroke.mark); setPlaying(stroke.playing); stroke = null; viewer.controls.enabled = true; return; } // the second finger means: turn the avatar
@@ -541,6 +596,7 @@ view.addEventListener('pointerdown', e => {
   if (!state.avatar || e.button) return;
   if (viewer.onHandle(e)) return;
   const ray = viewer.ray(e.clientX, e.clientY);
+  if (taker = features.find(f => f.down?.(app, e, ray))) { viewer.controls.enabled = false; return; }
   if (painting()) {
     state.live.freeze();
     const hit = state.live.hit(ray.ray);
@@ -561,6 +617,7 @@ view.addEventListener('pointerdown', e => {
 }, true);
 view.addEventListener('pointermove', e => {
   ring(e);
+  if (taker) return taker.move?.(app, e, viewer.ray(e.clientX, e.clientY));
   if (stroke) {
     if (stroke.id !== e.pointerId) return;
     const hit = state.live.hit(viewer.ray(e.clientX, e.clientY).ray);
@@ -586,18 +643,21 @@ view.addEventListener('pointermove', e => {
 });
 const lift = e => {
   touches.delete(e.pointerId);
+  if (taker) { const f = taker; taker = null; viewer.controls.enabled = true; f.up?.(app, e, viewer.ray(e.clientX, e.clientY)); return; }
   if (stroke && stroke.id === e.pointerId) { const s = stroke; stroke = null; state.live.unmark(s.mark); setPlaying(s.playing); viewer.controls.enabled = true; endPaint(s.mask, s.mine, s.hit, s.base); return; }
   if (moveSticky?.id === e.pointerId) { const { moved, playing } = moveSticky; moveSticky = null; viewer.controls.enabled = true; if (moved) { setPlaying(playing); commit(); return; } }
   const tapped = down && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 6 && !touches.size && e.type === 'pointerup' && !e.button;
   if (moveObject) {
     const { id, moved } = moveObject;
     moveObject = null; viewer.controls.enabled = true;
-    if (moved) { drawObjects(); commit(); } else if (tapped) { state.openObject = id; setTab('objects'); drawObjects(); }
+    if (moved) { redraw.objects(); commit(); } else if (tapped) { state.openObject = id; setTab('objects'); redraw.objects(); }
     return;
   }
   if (!tapped || !state.avatar || viewer.handles.dragging) return;
   viewer.controls.enabled = true;
-  if (state.tab === 'objects') { if (state.openObject && viewer.handles.axis === null) { state.openObject = null; drawObjects(); } return; }
+  const waits = f => f.waiting?.() ? 0 : 1; // whoever asked for a spot comes first
+  if (features.toSorted((a, b) => waits(a) - waits(b)).some(f => f.tap?.(app, e, viewer.ray(e.clientX, e.clientY)))) return;
+  if (state.tab === 'objects') { if (state.openObject && viewer.handles.axis === null) { state.openObject = null; redraw.objects(); } return; }
   if (state.tab !== 'look') return;
   state.live.freeze();
   const hit = state.live.hit(viewer.ray(e.clientX, e.clientY).ray);
@@ -622,12 +682,12 @@ view.addEventListener('pointerleave', () => { $('ring').hidden = true; });
 
 /* ---------- objects ---------- */
 const BONES = { head: 'Head', neck: 'Neck', upperChest: 'Chest and back', chest: 'Ribs', hips: 'Hips', leftShoulder: 'Left shoulder', rightShoulder: 'Right shoulder',
-  leftHand: 'Left hand', rightHand: 'Right hand', leftLowerArm: 'Left forearm', rightLowerArm: 'Right forearm', leftLowerLeg: 'Left shin', rightLowerLeg: 'Right shin', leftFoot: 'Left foot', rightFoot: 'Right foot' };
+  leftHand: 'Left hand', rightHand: 'Right hand', leftLowerArm: 'Left forearm', rightLowerArm: 'Right forearm', leftLowerLeg: 'Left shin', rightLowerLeg: 'Right shin', leftFoot: 'Left foot', rightFoot: 'Right foot', root: 'Ground below you' };
 const GRIPS = { translate: 'Move', rotate: 'Turn', scale: 'Size' };
 const objectOf = id => state.doc.objects.find(o => o.id === id);
 
 $('objectFile').onchange = e => { addObject(e.target.files[0]); e.target.value = ''; };
-async function addObject(file) {
+async function addObject(file, change) { // `change` can set the new object up
   const { doc, files, models, avatar } = state;
   if (!file) return;
   if (!avatar || avatar.world) return say('Open an avatar first.');
@@ -641,28 +701,35 @@ async function addObject(file) {
     doc.objects.push({ id, file: id, name: file.name.replace(/\.glb$/i, ''), bone: ['upperChest', 'chest', 'hips'].find(b => avatar.bones[b] !== undefined), x: 0, y: 0, z: -0.25, q: [0, 0, 0, 1], size: model.size,
       own: !!model.own, motion: model.own ? 'still' : wings ? 'flap' : 'float', amount: wings ? 0.5 : 0.3, seconds: wings ? 1.5 : 4, wings: 'one', axis: 'y', tris: 0 });
     state.openObject = id;
-    setTab('objects'); setCam('back');
-    act(() => {}, drawObjects); say('');
+    setTab('objects'); setCam('back'); change?.(doc.objects.at(-1));
+    act(() => {}, redraw.objects); say('');
   } catch (e) {
     console.error(e);
     say(`Could not add ${file.name}. ${e.message}`);
   }
 }
+// Only one feature has something selected at a time.
+function only(id) { for (const f of features) if (f.id !== id) f.release?.(app); }
+let holding = null; // the feature whose thing the handles hold
 // The handles hold the selected object while the Objects tab is open.
 function holdObject() {
   const holder = state.tab === 'objects' && state.openObject ? props.holder(state.openObject) : null;
-  if (holder) { if (viewer.handles.object !== holder) viewer.handles.attach(holder); } else viewer.handles.detach();
-  $('grips').hidden = !holder;
+  holding = holder ? null : state.avatar && features.find(f => f.hold?.(app));
+  const target = holder ?? (holding ? holding.hold(app) : null), can = holding ? holding.grips ?? ['translate'] : Object.keys(GRIPS);
+  if (target) { if (viewer.handles.object !== target) viewer.handles.attach(target); } else viewer.handles.detach();
+  if (target && !can.includes(viewer.handles.mode)) setGrip(can[0]);
+  $('grips').hidden = !target || can.length < 2;
+  for (const b of $('grips').querySelectorAll('[data-grip]')) b.hidden = !can.includes(b.dataset.grip);
 }
 function setGrip(mode) {
   viewer.handles.setMode(mode);
   for (const b of $('grips').querySelectorAll('[data-grip]')) b.setAttribute('aria-pressed', b.dataset.grip === mode);
 }
 for (const [mode, text] of Object.entries(GRIPS)) { const b = button(text, () => setGrip(mode), ''); b.dataset.grip = mode; $('grips').append(b); }
-$('grips').append(button('Zoom to it', () => viewer.focus(props.holder(state.openObject)), ''));
+$('grips').append(button('Zoom to it', () => viewer.focus(viewer.handles.object), ''));
 setGrip('translate');
-viewer.handles.addEventListener('objectChange', () => readHolder(state.openObject));
-viewer.handles.addEventListener('mouseUp', () => { drawObjects(); commit(); });
+viewer.handles.addEventListener('objectChange', () => holding ? holding.moved?.(app, viewer.handles.object) : readHolder(state.openObject));
+viewer.handles.addEventListener('mouseUp', () => { if (holding) pages[state.tab](); else pages.objects(); commit(); });
 let sizeAt = 1;
 viewer.handles.addEventListener('mouseDown', () => { sizeAt = objectOf(state.openObject)?.size ?? 1; });
 function readHolder(id) {
@@ -683,16 +750,16 @@ function copyObject(o) {
   if (state.doc.objects.length >= 8) return say('8 objects is the most this editor adds.');
   const id = newId('o');
   state.models.set(id, state.models.get(o.id));
-  act(() => { state.doc.objects.push({ ...structuredClone(o), id, x: o.x + 0.1 }); state.openObject = id; }, drawObjects);
+  act(() => { state.doc.objects.push({ ...structuredClone(o), id, x: o.x + 0.1 }); state.openObject = id; }, redraw.objects);
 }
-const removeObject = o => act(() => { state.doc.objects.splice(state.doc.objects.indexOf(o), 1); state.openObject = null; }, drawObjects);
+const removeObject = o => act(() => { state.doc.objects.splice(state.doc.objects.indexOf(o), 1); state.openObject = null; }, redraw.objects);
 
 function drawObjects() {
   const { doc, models } = state;
   $('tab-objects').replaceChildren(el('h2', { textContent: 'Objects' }), el('p', { className: 'hint', textContent: 'Add a sword, wings, a pet or anything else saved as .glb. Drag it on the avatar, or use the coloured handles.' }),
     button('Add an object', () => state.avatar ? $('objectFile').click() : say('Open an avatar first.')),
     ...doc.objects.map(o => {
-      const on = state.openObject === o.id, head = el('button', { onclick: () => { state.openObject = on ? null : o.id; drawObjects(); } }, el('b', { textContent: o.name }), el('em', { textContent: MOTIONS[o.motion] }));
+      const on = state.openObject === o.id, head = el('button', { onclick: () => { state.openObject = on ? null : o.id; redraw.objects(); } }, el('b', { textContent: o.name }), el('em', { textContent: MOTIONS[o.motion] }));
       head.setAttribute('aria-expanded', on);
       const box = el('div', { className: `part${on ? ' open' : ''}` }, head);
       if (on) box.append(objectEditor(o, models.get(o.id)));
@@ -704,12 +771,12 @@ function objectEditor(o, model) {
   const box = el('div', { className: 'edit' }), angles = new THREE.Euler().setFromQuaternion(new THREE.Quaternion(...o.q), 'YXZ'), deg = v => `${v}°`;
   const turn = axis => v => { angles[axis] = v * Math.PI / 180; o.q = new THREE.Quaternion().setFromEuler(angles).toArray(); }, angle = axis => Math.round(angles[axis] * 180 / Math.PI);
   box.append(choose('Attach to', o.bone, Object.entries(BONES).filter(([b]) => state.avatar.bones[b] !== undefined), v => changeBone(o, v)));
-  if (model.own) box.append(toggle('Play its own animation', o.own && o.wings === 'one', v => { o.own = v; if (v) o.wings = 'one'; queueMicrotask(drawObjects); }));
-  box.append(el('p', { className: 'small', textContent: model.own ? 'Extra movement' : 'Movement' }), ...motionControls(o, drawObjects));
+  if (model.own) box.append(toggle('Play its own animation', o.own && o.wings === 'one', v => { o.own = v; if (v) o.wings = 'one'; queueMicrotask(redraw.objects); }));
+  box.append(el('p', { className: 'small', textContent: model.own ? 'Extra movement' : 'Movement' }), ...motionControls(o, redraw.objects));
   if (o.motion === 'flap') box.append(choose('This file is', o.wings, [['one', 'One wing'], ['pair', 'One wing, add its mirror image'], ['split', 'Both wings together']], v => { o.wings = v; }));
   else if (o.wings !== 'one') box.append(toggle('Left and right pair', o.wings === 'pair', v => { o.wings = v ? 'pair' : 'one'; }));
   else box.append(toggle('Add a mirrored copy on the other side', false, () => { o.wings = 'pair'; }));
-  box.append(group('Exact position', slider('Size', o.size, [0.03, 2.5, 0.01], cm, v => { o.size = v; }), slider('Up and down', o.y, [-1.5, 1.5, 0.01], cm, v => { o.y = v; }), slider('Forward and back', o.z, [-1, 1, 0.01], cm, v => { o.z = v; }),
+  box.append(group('Exact position', slider('Size', o.size, [0.03, 2.5, 0.01], cm, v => { o.size = v; }), slider('Up and down', o.y, [-1.5, o.bone === 'root' ? 2.5 : 1.5, 0.01], cm, v => { o.y = v; }), slider('Forward and back', o.z, [-1, 1, 0.01], cm, v => { o.z = v; }),
     slider('Side to side', o.x, [-1, 1, 0.01], cm, v => { o.x = v; }), slider('Turn', angle('y'), [-180, 180, 1], deg, turn('y')), slider('Tilt', angle('x'), [-90, 90, 1], deg, turn('x')), slider('Roll', angle('z'), [-180, 180, 1], deg, turn('z'))));
   if (model.triangles > 200) {
     const s = slider('Triangles', o.tris ? Math.round(o.tris / model.triangles * 100) : 100, [2, 100, 1], v => whole(model.triangles * v / 100), () => {});
@@ -733,10 +800,10 @@ function drawExtras() {
     const s = doc.swarms.find(x => x.kind === kind), card = el('div', { className: 'card' });
     card.append(toggle(info.label, !!s, on => {
       if (!on) doc.swarms.splice(doc.swarms.indexOf(s), 1);
-      else { const fresh = newSwarm(kind), room = MOST - others(); if (room < 2) { say(`${MOST} particles is the most. Lower another number first.`); return queueMicrotask(drawExtras); } fresh.count = Math.min(fresh.count, room); fresh.size *= unit(); fresh.spread *= unit(); doc.swarms.push(fresh); setCam('front'); }
-      drawExtras();
+      else { const fresh = newSwarm(kind), room = MOST - others(); if (room < 2) { say(`${MOST} particles is the most. Lower another number first.`); return queueMicrotask(redraw.extras); } fresh.count = Math.min(fresh.count, room); fresh.size *= unit(); fresh.spread *= unit(); doc.swarms.push(fresh); setCam('front'); }
+      redraw.extras();
     }, true));
-    if (s) card.append(slider('How many', s.count, [1, Math.max(1, Math.min(20, MOST - others(s))), 1], v => v, v => { s.count = v; }), slider('Size', s.size, [0.02, 0.4, 0.01].map(v => v * unit()), length, v => { s.size = v; }), slider('Distance', s.spread, [0.3, 1.5, 0.05].map(v => v * unit()), length, v => { s.spread = v; }),
+    if (s) card.append(slider('How many', s.count, [1, Math.max(1, Math.min(20, MOST - others(s))), 1], v => v, v => { s.count = v; }), slider('Size', s.size, [0.01, 0.4, 0.002].map(v => v * unit()), length, v => { s.size = v; }), slider('Distance', s.spread, [0.3, 1.5, 0.05].map(v => v * unit()), length, v => { s.spread = v; }),
       slider('One round takes', s.seconds, [2, 24, 1], secs, v => { s.seconds = v; }), slider('Glow', s.glow, [0, 1, 0.05], percent, v => { s.glow = v; }), colour('Colour', s.colour, v => { s.colour = v; }));
     box.append(card);
   }
@@ -745,7 +812,7 @@ function drawExtras() {
   const n = hairOf(avatar).list.length, h = doc.hair;
   if (!n) return box.append(el('p', { className: 'hint', textContent: 'The hair of this avatar has no moving bones.' }));
   box.append(el('div', { className: 'card' }, slider('Softer hair', h.soft, [0, 1, 0.05], percent, v => { h.soft = v; }), toggle('Keep long hair out of the back', h.keepOut, v => { h.keepOut = v; }), toggle('Hair flies behind when running', h.free, v => { h.free = v; }),
-    button('Shake it', () => { state.shake = performance.now(); setCam('back'); })));
+    button('Shake it', () => { state.shake = performance.now(); state.move = 'shake'; setCam('back'); })));
 }
 
 /* ---------- music ---------- */
@@ -759,7 +826,7 @@ async function addMusic(file) {
   const id = `song${Date.now()}`;
   state.files.set(id, file); say('');
   const again = state.doc.music?.follow;
-  act(() => { state.doc.music = { volume: 0.1, range: 5, ...state.doc.music, follow: false, file: id, name: file.name }; }, drawMusic);
+  act(() => { state.doc.music = { volume: 0.1, range: 5, ...state.doc.music, follow: false, file: id, name: file.name }; }, redraw.music);
   loadSong();
   if (state.wantBeat) { const change = state.wantBeat, kind = state.wantKind; state.wantBeat = null; if (await follow(true, true)) change(x => { x.beat = kind; }); return; }
   setTab('music');
@@ -818,9 +885,11 @@ function drawMusic() {
 const FORM = 'https://form.jotform.com/263554353138055';
 const ICONS = { good: 'M5 13l5 5 9-11', warn: 'M12 5v9M12 18v1', bad: 'M6 6l12 12M18 6L6 18' };
 function checkRow(c) {
+  if (c.title) return el('p', { className: 'small', textContent: c.title });
   const row = el('div', { className: `check ${c.state}` });
   row.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="${ICONS[c.state]}"/></svg>`;
   row.append(el('b', { textContent: c.name }), el('span', { textContent: c.value }), el('p', { textContent: c.note }));
+  if (c.fix) row.append(fixButton(app, c.fix));
   return row;
 }
 const avatarPrims = () => state.avatar.entries.map(({ m, p }) => { const data = primData(state.avatar, m, p); return { m, p, data, index: data.index }; });
@@ -840,12 +909,13 @@ function drawChecks() {
   if (avatar) {
     const own = triangles(avatarPrims()), now = avatar.shorter ? [...avatar.shorter.values()].reduce((n, i) => n + i.length / 3, 0) : own;
     const extra = doc.objects.reduce((n, o) => n + objectTriangles(o, models.get(o.id)) * (o.wings === 'pair' ? 2 : 1), 0) + state.props.swarms.reduce((n, { s, mesh }) => n + s.count * mesh.geometry.index.count / 3, 0);
-    const size = avatar.size + (files.get(doc.music?.file)?.size ?? 0) + doc.objects.reduce((n, o) => n + files.get(o.file).size, 0), joints = doc.objects.reduce((n, o) => n + (o.wings === 'one' ? 1 : 2) + (playsOwn(o, models.get(o.id)) ? models.get(o.id).own.joints.size : 0), 0) + doc.swarms.reduce((n, s) => n + s.count, 0) + doc.picks.filter(k => k.kind === 'piece' && k.motion !== 'still').length;
-    box.append(...checkAvatar({ ...avatar, size, joints, triangles: now + extra }).map(checkRow));
+    const size = avatar.size + (files.get(doc.music?.file)?.size ?? 0) + doc.objects.reduce((n, o) => n + files.get(o.file).size, 0) + [...new Set(doc.sounds?.list.map(s => s.file))].reduce((n, f) => n + (files.get(f)?.size ?? 0), 0), joints = doc.objects.reduce((n, o) => n + (o.wings === 'one' ? 1 : 2) + (playsOwn(o, models.get(o.id)) ? models.get(o.id).own.joints.size : 0), 0) + doc.swarms.reduce((n, s) => n + s.count, 0) + doc.picks.filter(k => k.kind === 'piece' && k.motion !== 'still').length;
+    avatar.moreBones = joints;
+    box.append(...checkAvatar({ ...avatar, doc, size, joints, jointsLeft: countBones(app)?.now, triangles: now + extra }).map(checkRow));
     const s = slider(avatar.world ? 'Triangles of the object' : 'Triangles of the avatar', Math.round((doc.shrink || own) / own * 100), [5, 100, 1], v => whole(own * v / 100), () => {}), input = s.querySelector('input'), keep = input.oninput;
     input.oninput = e => { e.stopPropagation(); keep(); };
-    input.onchange = async e => { e.stopPropagation(); say('Making it lighter…'); await breath(); doc.shrink = +input.value < 100 ? Math.round(own * input.value / 100) : 0; await sync(); commit(); drawChecks(); say(''); };
-    box.append(el('p', { className: 'small', textContent: 'Fewer triangles' }), el('div', { className: 'card' }, s, el('p', { className: 'hint', textContent: now < own ? `${whole(own)} became ${whole(now)}. The moving face and the edges between parts keep their shape.` : 'Flat areas lose triangles first. The moving face and the edges between parts keep their shape.' }),
+    input.onchange = async e => { e.stopPropagation(); say('Making it lighter…'); await breath(); doc.shrink = +input.value < 100 ? Math.round(own * input.value / 100) : 0; await sync(); commit(); redraw.check(); say(''); };
+    box.append(el('p', { className: 'small', textContent: 'Fewer triangles' }), el('div', { className: 'card', id: 'fewerCard' }, s, el('p', { className: 'hint', textContent: now < own ? `${whole(own)} became ${whole(now)}. The moving face and the edges between parts keep their shape.` : 'Flat areas lose triangles first. The moving face and the edges between parts keep their shape.' }),
       ...(now > doc.shrink * 1.05 && doc.shrink ? [el('p', { className: 'hint', textContent: 'This is as far as it goes without breaking the shape.' })] : [])));
   } else box.append(el('p', { className: 'hint', textContent: 'Open an avatar to check it.' }));
   box.append(el('p', { className: 'small', textContent: 'Other tools' }), button('Shrink a separate GLB', () => $('light').showModal()), button('Report a bug or idea', report));
@@ -862,8 +932,9 @@ $('bug').onclick = report;
 async function build() {
   await sync();
   const { avatar, live, doc, files, models, tall } = state, { face } = doc, song = doc.music && files.get(doc.music.file);
-  return exportAvatar({ avatar, live, beat: live.beat, doc, files, models, tall, music: song && { ...doc.music, bytes: new Uint8Array(await song.arrayBuffer()), mime: AUDIO[song.name.split('.').pop().toLowerCase()] },
+  const blob = await exportAvatar({ app, avatar, live, beat: live.beat, doc, files, models, tall, music: song && { ...doc.music, bytes: new Uint8Array(await song.arrayBuffer()), mime: AUDIO[song.name.split('.').pop().toLowerCase()] },
     shapes: { blink: avatar.roles.blink?.name, wink: face.wink.shape, smile: face.smile.shape, sad: face.sad.shape, angry: face.angry.shape, surprised: face.surprised.shape, glanceL: 'Look_L', glanceR: 'Look_R' } });
+  return finishFile(app, blob);
 }
 let finished = null;
 $('exportBtn').onclick = async () => {
@@ -872,8 +943,8 @@ $('exportBtn').onclick = async () => {
   await breath();
   try {
     finished = await build();
-    const length = new DataView(await finished.slice(0, 20).arrayBuffer()).getUint32(12, true), json = JSON.parse(await finished.slice(20, 20 + length).text());
-    const checks = checkAvatar({ ...state.avatar, json, size: finished.size }, true), bad = checks.some(c => c.state === 'bad');
+    const { json, bin } = readGlb(await finished.arrayBuffer());
+    const checks = checkAvatar({ ...state.avatar, json, bin, size: finished.size }, true), bad = checks.some(c => c.state === 'bad');
     $('doneTitle').textContent = bad ? 'MEs will not take this one yet' : 'Ready for MEs';
     $('doneChecks').replaceChildren(...checks.map(checkRow));
     $('done').showModal();
@@ -896,7 +967,7 @@ addEventListener('keydown', e => {
   const key = e.key.toLowerCase(), held = e.ctrlKey || e.metaKey, o = state.tab === 'objects' && objectOf(state.openObject);
   const does = held ? { z: () => e.shiftKey ? redo() : undo(), y: redo, d: o && (() => copyObject(o)) }[key]
     : { ' ': playOrStop, g: () => setGrip('translate'), r: () => setGrip('rotate'), s: () => setGrip('scale'), delete: o && (() => removeObject(o)), backspace: o && (() => removeObject(o)), f: o ? () => viewer.focus(props.holder(o.id)) : () => setCam('front'), 1: () => setCam('front'), 3: () => setCam('left'), 7: () => setCam('top'),
-      '[': () => { state.tool.size = Math.max(0.005, state.tool.size - 0.005); drawLook(); }, ']': () => { state.tool.size = Math.min(0.12, state.tool.size + 0.005); drawLook(); } }[key];
+      '[': () => { state.tool.size = Math.max(0.005, state.tool.size - 0.005); redraw.look(); }, ']': () => { state.tool.size = Math.min(0.12, state.tool.size + 0.005); redraw.look(); } }[key];
   if (!does || key === ' ' && e.target.matches('button')) return;
   e.preventDefault(); does();
 });
@@ -925,18 +996,14 @@ function frame(delta) {
       else if (a.oldFacePlayed) a.vrm.scene.traverse(o => { if (o.morphTargetInfluences) o.morphTargetInfluences.fill(0); });
       a.oldFacePlayed = !doc.events.length;
     }
-    if (state.shake) { // side to side and around, to see how the hair moves
-      const s = (performance.now() - state.shake) / 1000, on = s < 4, wave = on ? Math.sin(s * 5) * Math.min(1, 4 - s) : 0;
-      a.turn ??= a.vrm.scene.rotation.y;
-      a.vrm.scene.position.x = wave * 0.18; a.vrm.scene.rotation.y = a.turn + wave * 0.5;
-      if (!on) state.shake = 0;
-    }
+    if (state.shake) moveBody(app, delta); // to see how hair and clothes move
     a.wall?.colliders[0].updateWorldMatrix(true, false);
     a.vrm.update(delta);
     for (const [s, v] of values) if (!s.expression && (v || !a.quiet?.has(s))) s.set(v);
     a.quiet = new Set([...values].filter(([, v]) => !v).map(([s]) => s));
     props.animate(doc.objects, t, loop, state.tall, live.beat, state.models);
     live.animate(t, loop);
+    for (const f of features) f.frame?.(app, t, delta);
   }
   $('head')?.style.setProperty('--at', t / loop);
   $('clock').textContent = `${t.toFixed(1)} s`;
@@ -951,7 +1018,7 @@ function tick(now) {
 player.onplay = () => { if (follows()) setPlaying(true); };
 setupClip({ state, viewer, say, setPlaying, player });
 setupHelp(setTab);
-export const app = { state, viewer, props, open, frame, setTab, setCam, setGlow, addObject, addMusic, addSticker, follow, build, sync, commit, undo, redo, act, drawAll, save, running: true };
+export const app = { state, viewer, props, open, frame, setTab, setCam, setGlow, addObject, addMusic, addSticker, follow, build, sync, commit, undo, redo, act, drawAll, save, say, breath, newId, setPlaying, only, hold: holdObject, draw: tab => pages[tab]?.(), running: true };
 state.props = props;
 window.vrmEditor = app; // handle for tests
 setupShrinker(); setTab('face'); setGlow(true); drawAll(); drawProjects(); steps();

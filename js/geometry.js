@@ -15,6 +15,9 @@ export function readPrim(g, prim) {
     index: prim.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i) : Uint32Array.from(g.read(prim.indices)) };
 }
 
+// Where painted lamp light (lights.js) is kept on a primitive, or undefined.
+export const lightOf = (json, prim) => { const m = json.materials?.[prim.material]; return m?.extras?.painted_light && prim.attributes[`TEXCOORD_${m.emissiveTexture?.texCoord}`] !== undefined ? `TEXCOORD_${m.emissiveTexture.texCoord}` : undefined; };
+
 // A smaller set of the same data with only the given triangles.
 // uv: { at: Float32Array (2 per corner), variant: Uint8Array (corners that must not be shared) }
 export function cut(data, index, { uv, offset = 0, extraTarget } = {}) {
@@ -258,16 +261,17 @@ export async function shrink(list, goal, limit = 0.03) {
     // Shapes that move (faces) keep every vertex that a shape touches.
     let moving = 0;
     for (const t of targets) if (t.POSITION) { const d = t.POSITION.a; for (let v = 0; v < count; v++) if (!lock[v] && Math.abs(d[v * 3]) + Math.abs(d[v * 3 + 1]) + Math.abs(d[v * 3 + 2]) > 1e-5) { lock[v] = 1; moving++; } }
-    const extra = new Float32Array(count * 5), n = attrs.NORMAL && asFloats(attrs.NORMAL), uv = attrs.TEXCOORD_0 && asFloats(attrs.TEXCOORD_0);
+    const light = item.data.light && attrs[item.data.light] && asFloats(attrs[item.data.light]), wide = light ? 6 : 5, extra = new Float32Array(count * wide), n = attrs.NORMAL && asFloats(attrs.NORMAL), uv = attrs.TEXCOORD_0 && asFloats(attrs.TEXCOORD_0);
     for (let v = 0; v < count; v++) {
-      if (n) extra.set(n.subarray(v * 3, v * 3 + 3), v * 5);
-      if (uv) extra.set(uv.subarray(v * 2, v * 2 + 2), v * 5 + 3);
+      if (n) extra.set(n.subarray(v * 3, v * 3 + 3), v * wide);
+      if (uv) extra.set(uv.subarray(v * 2, v * 2 + 2), v * wide + 3);
+      if (light) extra[v * wide + 5] = light[v * 2]; // flat walls must keep the corners that hold their light
     }
-    return { item, index, lock, extra, p: Float32Array.from(p), scale: MeshoptSimplifier.getScale(p, 3) || 1, face: moving > 0 };
+    return { item, index, lock, extra, wide, p: Float32Array.from(p), scale: MeshoptSimplifier.getScale(p, 3) || 1, face: moving > 0 };
   });
   const whole = Math.max(...work.map(w => w.scale)) * limit;
   const at = (error, faces, flags) => work.map(w => w.face && !faces ? w.item.index
-    : MeshoptSimplifier.simplifyWithAttributes(w.index, w.p, 3, w.extra, 5, [0.5, 0.5, 0.5, 0.4, 0.4], w.lock, 3, Math.min(1, error / w.scale), flags)[0]);
+    : MeshoptSimplifier.simplifyWithAttributes(w.index, w.p, 3, w.extra, w.wide, [0.5, 0.5, 0.5, 0.4, 0.4, 1].slice(0, w.wide), w.lock, 3, Math.min(1, error / w.scale), flags)[0]);
   const count = r => r.reduce((n, i) => n + i.length / 3, 0);
   let best;
   for (const [faces, flags] of [[false, []], [true, []], [true, ['Permissive']]]) { // faces and hard edges only when the rest is not enough
@@ -305,7 +309,7 @@ export async function shrinkFile(source, goal) {
   g.dropUnused();
   return { blob: g.toBlob(), before, after: index.reduce((n, i) => n + i.length / 3, 0) };
 }
-export const primsOf = g => g.json.meshes.flatMap(m => m.primitives.filter(p => (p.mode ?? 4) === 4).map(prim => { const data = readPrim(g, prim); return { prim, data, index: data.index }; }));
+export const primsOf = g => g.json.meshes.flatMap(m => m.primitives.filter(p => (p.mode ?? 4) === 4).map(prim => { const data = readPrim(g, prim); data.light = lightOf(g.json, prim); return { prim, data, index: data.index }; }));
 
 export function writeShape(g, data) { // adds geometry data to a file
   const put = x => g.accessor(x.a, x.type, x.normalized ? { normalized: true } : {}), all = set => mapValues(set, put);

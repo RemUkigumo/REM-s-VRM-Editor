@@ -12,7 +12,13 @@ async function run(mode, work) {
 const range = id => IDBKeyRange.bound(`${id}/`, `${id}/\uffff`);
 
 export const listProjects = async () => (await run('readonly', p => p.getAll())).sort((a, b) => b.changed - a.changed);
-export const saveProject = (project, files) => run('readwrite', (p, f) => { p.put(project); for (const [name, value] of files) f.put(value, `${project.id}/${name}`); });
+// `used` are the names of all files the project still needs. Rebuilt copies of the opened file that it no longer needs are big, so they go.
+export const saveProject = (project, files, used) => run('readwrite', (p, f) => {
+  p.put(project);
+  for (const [name, value] of files) f.put(value, `${project.id}/${name}`);
+  const known = f.getAllKeys(range(project.id));
+  known.onsuccess = () => { for (const k of known.result) { const name = k.slice(project.id.length + 1); if (/^base\w+$/.test(name) && used && !used.has(name)) f.delete(k); } };
+});
 export const removeProject = id => run('readwrite', (p, f) => { p.delete(id); f.delete(range(id)); });
 export async function loadFiles(id) {
   const keys = await run('readonly', (p, f) => f.getAllKeys(range(id))), values = await run('readonly', (p, f) => f.getAll(range(id)));

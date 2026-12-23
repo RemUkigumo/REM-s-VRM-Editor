@@ -5,7 +5,7 @@ const STEPS = [
   ['#openBtn', null, 'Open your avatar', 'Drop in a .vrm avatar or a .glb object. It stays on your device, nothing is uploaded.'],
   ['[data-tab=face]', 'face', 'Bring the face to life', 'Blinks, smiles and winks run by themselves. Drag the blocks on the timeline to move them.'],
   ['[data-tab=look]', 'look', 'Change how it looks', 'Tap anything in 3D, then pick a colour, a material, a glow or a moving pattern. With Sticker you put your own picture on it.'],
-  ['[data-tab=objects]', 'objects', 'Add things', 'Attach wings, pets or props here. Extras has petals and bubbles, and Music adds a song that lights can follow.'],
+  ['[data-tab=objects]', 'objects', 'Add things', 'Attach wings, pets or props here. Extras has seasons, snow and softer hair, and Music adds a song that lights can follow.'],
   ['#exportBtn', null, 'Take it to MEs', 'Export saves a new file with everything inside. Your original stays as it was.'],
 ];
 export function setupHelp(setTab) {

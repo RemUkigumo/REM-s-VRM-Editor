@@ -1,18 +1,24 @@
 // Which triangles get which look. "Targets" are the parts of the file, loose pieces and painted areas.
 //   part:  id is the material name
 //   piece: { id, kind: 'piece', on, seeds: [[mesh, primitive, vertex]], motion… }
+//   part of a world object that moves: see movers.js
 //   paint: { id, kind: 'paint', on, mask }   `on` is the part or piece it lies on
 //   sticker: { id, kind: 'sticker', on, picture, at, normal, size, … }
 import * as THREE from 'three';
-import { readPrim, piecesOf, maskFaces, cut, uvAround, uvFront, uvSides, restPose, unpackMask, asFloats, stickerFaces, stickerUv, metresPer } from './geometry.js';
+import { lightOf, readPrim, piecesOf, maskFaces, cut, uvAround, uvFront, uvSides, restPose, unpackMask, asFloats, stickerFaces, stickerUv, metresPer } from './geometry.js';
 import { isPlain, needsHole } from './dress.js';
 import { placeIn } from './rig.js';
+import { wholeMove } from './movers.js';
 
 export const lookOf = (doc, id) => doc.looks[id] ?? (doc.picks.some(p => p.id === id) ? null : doc.looks['*']) ?? null;
 
 export function primData(avatar, m, p) {
   const key = `${m}/${p}`;
-  return avatar.prims.get(key) ?? avatar.prims.set(key, readPrim(avatar.editor, avatar.json.meshes[m].primitives[p])).get(key);
+  if (avatar.prims.has(key)) return avatar.prims.get(key);
+  const prim = avatar.json.meshes[m].primitives[p], data = readPrim(avatar.editor, prim);
+  data.light = lightOf(avatar.json, prim);
+  avatar.prims.set(key, data);
+  return data;
 }
 export const partOf = (avatar, m, p) => avatar.defs[avatar.json.meshes[m].primitives[p].material]?.name ?? '';
 
@@ -35,7 +41,7 @@ export const inPiece = (data, seeds) => { const own = piecesOf(data), want = new
 
 // Splits one primitive. Answers null when nothing about its shape changes.
 export function split(avatar, doc, files, m, p) {
-  const data = primData(avatar, m, p), part = partOf(avatar, m, p), short = avatar.shorter?.get(`${m}/${p}`);
+  const data = primData(avatar, m, p), part = partOf(avatar, m, p), short = avatar.shorter?.get(`${m}/${p}`), whole = wholeMove(avatar, doc, part);
   const picks = doc.picks.filter(k => k.part === part || k.all); // a sticker can cover several parts
   let rest = short ?? data.index;
   const out = [];
@@ -45,10 +51,10 @@ export function split(avatar, doc, files, m, p) {
     const inside = inPiece(data, seeds), a = [], b = [];
     for (let i = 0; i < rest.length; i += 3) (inside(rest[i]) ? a : b).push(rest[i], rest[i + 1], rest[i + 2]);
     if (!a.length) continue;
-    out.push({ target: k.id, index: Uint32Array.from(a), pick: k });
+    out.push({ target: k.id, index: Uint32Array.from(a), pick: whole && !moving(k) ? whole : k }); // a piece goes along with its part
     rest = Uint32Array.from(b);
   }
-  if (rest.length) out.unshift({ target: part, index: rest });
+  if (rest.length) out.unshift({ target: part, index: rest, ...whole && { pick: whole } });
   for (const [n, k] of picks.filter(k => k.kind === 'sticker' || k.kind === 'paint' && files.get(k.mask)?.length).entries()) { // newer areas lie on top
     const sticker = k.kind === 'sticker' && k;
     for (const below of out.filter(o => !o.offset && (k.all || o.target === k.on))) {
@@ -59,7 +65,7 @@ export function split(avatar, doc, files, m, p) {
   const shaped = out.map(o => ({ ...o, pattern: lookOf(doc, o.target)?.pattern }));
   return out.length === 1 && !short && !shaped[0].pattern && !moving(shaped[0].pick) ? null : shaped;
 }
-export const moving = pick => pick?.kind === 'piece' && pick.motion !== 'still';
+export const moving = pick => (pick?.kind === 'piece' || pick?.kind === 'part') && pick.motion !== 'still';
 
 // The triangles of one split item, ready to draw or write.
 export function build(avatar, m, p, item, extraTarget) {

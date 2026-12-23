@@ -97,9 +97,10 @@ export class Props {
     this.swarmSign = sign;
     for (const s of this.swarms) { s.mesh.removeFromParent(); s.mesh.geometry.dispose(); s.mesh.material.dispose(); }
     this.swarms = swarms.map(s => {
-      const { position, normal, index } = swarmShape(s.kind), g = new THREE.BufferGeometry(), def = swarmMaterial(s), e = def.extensions ?? {}, colour = new THREE.Color(s.colour);
+      const { position, normal, index, colour: tint } = swarmShape(s.kind, s), g = new THREE.BufferGeometry(), def = swarmMaterial(s), e = def.extensions ?? {}, colour = new THREE.Color(s.colour);
       g.setAttribute('position', new THREE.BufferAttribute(position, 3)); g.setAttribute('normal', new THREE.BufferAttribute(normal, 3)); g.setIndex(new THREE.BufferAttribute(index, 1));
-      const m = new THREE.MeshPhysicalMaterial({ color: colour, roughness: def.pbrMetallicRoughness.roughnessFactor, metalness: 0, transmission: e.KHR_materials_transmission ? 1 : 0, ior: 1.15, clearcoat: e.KHR_materials_clearcoat ? 1 : 0, clearcoatRoughness: 0.02 });
+      if (tint) g.setAttribute('color', new THREE.BufferAttribute(tint, 3));
+      const m = new THREE.MeshPhysicalMaterial({ color: colour, roughness: def.pbrMetallicRoughness.roughnessFactor, metalness: 0, transmission: e.KHR_materials_transmission ? 1 : 0, ior: 1.15, clearcoat: e.KHR_materials_clearcoat ? 1 : 0, clearcoatRoughness: 0.02, vertexColors: !!tint });
       if (s.glow) { m.emissive.copy(colour).multiplyScalar(s.glow); m.emissiveIntensity = 2; }
       const mesh = new THREE.InstancedMesh(g, m, s.count);
       mesh.frustumCulled = false; mesh.quaternion.copy(front);

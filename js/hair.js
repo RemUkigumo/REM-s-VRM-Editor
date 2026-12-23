@@ -5,7 +5,7 @@ import { primData } from './plan.js';
 import { restPose } from './geometry.js';
 import { boneAt, frontOf, isUnder, isVrm0, parentsOf } from './rig.js';
 
-const soften = (v, soft) => ({ stiffness: v.stiffness * (1 - 0.73 * soft), drag: v.drag + (0.3 - v.drag) * soft, gravity: v.gravity + 0.15 * soft });
+export const soften = (v, soft) => ({ stiffness: v.stiffness * (1 - 0.73 * soft), drag: v.drag + (0.3 - v.drag) * soft, gravity: v.gravity + 0.15 * soft });
 
 // Chains of joints under the head, and which of them hang down the back.
 export function hairOf(avatar) {
@@ -62,7 +62,9 @@ export function writeHair(g, avatar, h) {
     const sec = json.extensions.VRM.secondaryAnimation, round = sec.colliderGroups ??= [];
     const wall = h.keepOut ? round.push({ node: info.chest, colliders: [{ offset: (([x, y, z]) => ({ x, y, z }))(turn(0, 0, info.wall + 1)), radius: 1 }] }) - 1 : -1;
     for (const i of new Set(info.list.map(c => c.group))) {
-      const group = sec.boneGroups[i], back = info.list.filter(c => c.group === i && c.back).map(c => c.root);
+      const group = sec.boneGroups[i], own = info.list.filter(c => c.group === i).map(c => c.root), others = group.bones.filter(b => !own.includes(b));
+      if (others.length) { sec.boneGroups.push({ ...structuredClone(group), bones: others }); group.bones = own; } // a skirt in the same group stays as it is
+      const back = info.list.filter(c => c.group === i && c.back).map(c => c.root);
       const s = soften({ stiffness: group.stiffiness, drag: group.dragForce, gravity: group.gravityPower }, h.soft);
       Object.assign(group, { stiffiness: s.stiffness, dragForce: s.drag, gravityPower: s.gravity });
       if (h.free) group.center = -1;

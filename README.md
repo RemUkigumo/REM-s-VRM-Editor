@@ -7,8 +7,10 @@ A 3D workspace for VRM avatars and world objects, made for the game MEs. Drop in
 - **Objects:** drag `.glb` files onto the avatar, turn and size them, make them float, spin, swing, pulse or flap like wings. Objects that come with their own animation keep it
 - **Extras:** petals, bubbles, bats and sparkles, and softer hair that stays out of the body
 - **Music:** a song with volume and distance. Glows and movements can follow its beat
+- **World:** lamps in a house, with their light painted softly onto its walls, floors and ceilings
+- **World objects:** any part can float, spin, swing, sway in the wind, pulse or flap, together or every copy by itself. Up to 8 sounds, each at its own spot
 - **Film a clip:** a short video of the finished avatar, with its song
-- **Check:** the MEs limits, and fewer triangles for avatars and for any other `.glb`
+- **Check:** the MEs limits, fewer triangles for avatars and for any other `.glb`, and "Make it lighter" for world objects
 
 Undo works for everything, and projects are saved in the visitor's own browser. Avatars are never uploaded. There is no server and no AI.
 
@@ -33,12 +35,23 @@ There is nothing to build. Any static host works, including GitHub Pages. On you
 | `live.js`, `props.js` | Keep the avatar, objects and particles on screen in step with the document |
 | `paint.js` | Brush and same-colour picker |
 | `objects.js`, `particles.js`, `hair.js` | Attached files, particles, hair springs |
+| `movers.js`, `move.js` | Moving parts of world objects: the groups and their shapes, and the controls |
+| `sounds.js` | Sounds at a spot in the World tab |
+| `physics.js` | Sliders for hair, chest, skirt and other springs, and the movements that show them |
+| `bones.js` | Leaves unused joints out of the skins |
+| `companions.js`, `items.js` | Puts objects on the head, shoulder, hand and so on by measuring the avatar, and the built-in items |
+| `seasons.js` | Finds the clothes and gives them seasonal colours and particles |
 | `beat.js` | Finds the beat in a song |
 | `loop.js` | Timing of the loop and all movements |
 | `export.js` | Writes the new `.vrm` or `.glb` |
 | `glb.js`, `rig.js` | The file format, and where bones and objects sit |
 | `unpack.js` | Opens any `.glb`, also Draco and Meshopt compressed ones, and tidies it |
+| `base.js`, `features.js` | Tools that change the opened file itself, step by step, and the list of features |
+| `lighten.js`, `hidden.js`, `joining.js` | "Make it lighter" for world objects: finds faces nobody can see, joins shapes and materials, shrinks pictures |
+| `lights.js`, `lightmaths.js` | Painted lamp light: the lamps on screen, the painted file, and the maths of light and shadow |
 | `check.js`, `licence.js` | The MEs limits, and the maker's rules |
+| `audit.js` | The check of world objects: what may not work, what costs frames, and repairs |
+| `switches.js` | Which parts are solid, and the shadow switch |
 | `viewer.js`, `room.js` | Camera, light, glow, handles |
 | `shrinker.js` | "Shrink a GLB" |
 | `clip.js`, `help.js` | "Film a clip", and the five-step tour on the first visit |

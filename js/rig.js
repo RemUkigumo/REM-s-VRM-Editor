@@ -2,10 +2,11 @@
 // "Avatar space" below always means: x to the avatar's left, y up, z forward, in metres.
 import * as THREE from 'three';
 
-export function humanBones(json) { // bone name -> node index
+export function humanBones(json) { // bone name -> node index. `root` is the node above the hips, which does not sway
   const v1 = json.extensions?.VRMC_vrm, v0 = json.extensions?.VRM;
-  if (v1) return Object.fromEntries(Object.entries(v1.humanoid.humanBones).map(([k, v]) => [k, v.node]));
-  return Object.fromEntries((v0?.humanoid.humanBones ?? []).map(b => [b.bone, b.node]));
+  const bones = Object.fromEntries(v1 ? Object.entries(v1.humanoid.humanBones).map(([k, v]) => [k, v.node]) : (v0?.humanoid.humanBones ?? []).map(b => [b.bone, b.node]));
+  const root = parentsOf(json)[bones.hips];
+  return root === undefined ? bones : { ...bones, root };
 }
 export const isVrm0 = json => !!json.extensions?.VRM && !json.extensions.VRMC_vrm;
 // VRM 0.x files look the other way.

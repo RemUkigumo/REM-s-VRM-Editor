@@ -3,19 +3,21 @@
 // (without a moving joint MEs freezes a face loop after 2 seconds).
 import * as THREE from 'three';
 import { GlbEditor } from './glb.js';
-import { WEIGHTS, faceKeys, motionAt, cyclesFor } from './loop.js';
+import { WEIGHTS, faceKeys, motionAt, cyclesFor, swayAt, swayTimes, steadyOnly } from './loop.js';
 import { humanBones, placeIn, placement, restWorlds } from './rig.js';
 import { build, holesIn, isOver, isTouched, lookOf, moving, partOf, pieceMovers, split } from './plan.js';
+import { allMoving, isFree, joinShapes, movedShapes, worldMovers } from './movers.js';
 import { evenOut } from './unpack.js';
 import { asFloats, cut, restPose, unpackMask, writeShape } from './geometry.js';
 import { dress } from './dress.js';
 import { copiesOf, copyShape, playsOwn } from './objects.js';
 import { pictureNow } from './sticker.js';
-import { keysPerSecond, swarmMaterial, swarmPose, swarmShape } from './particles.js';
+import { swarmTimes, swarmMaterial, swarmPose, swarmShape } from './particles.js';
 import { hairIsSet, writeHair } from './hair.js';
+import { features } from './features.js';
 
 // live: what is on screen (its measurements are reused). models: object id -> readObject() result. music: { bytes, mime, name, volume, range }
-export async function exportAvatar({ avatar, live, doc, files, models, music, shapes, tall, beat }) {
+export async function exportAvatar({ app, avatar, live, doc, files, models, music, shapes, tall, beat }) {
   const { loop } = doc, g = new GlbEditor(avatar.source), { json } = g;
   const worlds = restWorlds(json), bones = humanBones(json);
   json.animations = json.animations?.length ? json.animations : [{ name: 'Loop', samplers: [], channels: [] }];
@@ -34,11 +36,15 @@ export async function exportAvatar({ avatar, live, doc, files, models, music, sh
   const addNode = (parent, node) => { const i = json.nodes.push(node) - 1; (json.nodes[parent].children ??= []).push(i); return i; };
   const newJoint = (parent, node, world) => { const i = addNode(parent, node); joints.push({ i, world }); return i; };
   const motionKeys = (node, o, side) => {
-    const n = cyclesFor(loop, o.seconds) * 16, times = o.beat && beat ? beat.times(o.beat) : Array.from({ length: n + 1 }, (_, i) => loop * i / n), poses = times.map(t => motionAt(o, t, loop, side, beat));
+    const n = cyclesFor(loop, o.seconds) * ({ orbit: 48, alive: Math.max(48, Math.round(o.seconds * 15)) }[o.motion] ?? 16), times = o.beat && beat && !steadyOnly(o) ? beat.times(o.beat) : Array.from({ length: n + 1 }, (_, i) => loop * i / n), poses = times.map(t => motionAt(o, t, loop, side, beat));
     if (o.motion === 'float') key(times, poses.flatMap(p => p.t), 'VEC3', { node, path: 'translation' });
     else if (o.motion === 'pulse') key(times, poses.flatMap(p => [p.s, p.s, p.s]), 'VEC3', { node, path: 'scale' });
-    else if (o.motion !== 'still') key(times, poses.flatMap(p => p.r), 'VEC4', { node, path: 'rotation' });
+    else if (o.motion === 'orbit' || o.motion === 'alive') {
+      key(times, poses.flatMap(p => p.t), 'VEC3', { node, path: 'translation' }); key(times, poses.flatMap(p => p.r), 'VEC4', { node, path: 'rotation' });
+      if (o.motion === 'alive') key(times, poses.flatMap(p => [p.s, p.s, p.s]), 'VEC3', { node, path: 'scale' });
+    } else if (o.motion !== 'still') key(times, poses.flatMap(p => p.r), 'VEC4', { node, path: 'rotation' });
   };
+  // For the features: `clip` gets the keys, `newJoint(parent, node, world)` adds a moving bone, `waiting` holds promises to wait for.
   const kit = { g, json, clip, joints, waiting, key, pointerKey, addNode, newJoint, motionKeys, worlds, bones, loop, beat };
 
   addShapes(kit, avatar, live, doc, files);
@@ -47,14 +53,17 @@ export async function exportAvatar({ avatar, live, doc, files, models, music, sh
   if (doc.swarms.length) addSwarms(kit, doc.swarms, tall);
   if (music) addMusic(g, music, bones.hips ?? json.scenes?.[json.scene ?? 0]?.nodes[0] ?? 0);
   if (hairIsSet(doc.hair)) writeHair(g, avatar, doc.hair);
+  for (const f of features) await f.write?.(kit, app);
   await Promise.all(waiting);
 
   if (clip.channels.length) avatar.world || keepAlive(json, clip, worlds, bones, loop, key, newJoint);
   else json.animations.shift();
   if (!json.animations.length) delete json.animations;
   registerJoints(g, joints);
+  kit.late?.forEach(f => f()); // skins of their own, which must not get the joints above
   declareExtensions(g);
   dropWrongBounds(json);
+  if (kit.moved) dropLostMeshes(json);
   g.dropUnused();
   return g.toBlob();
 }
@@ -62,7 +71,9 @@ export async function exportAvatar({ avatar, live, doc, files, models, music, sh
 /* ---------- parts, pieces, painted areas and their looks ---------- */
 function addShapes(kit, avatar, live, doc, files) {
   const { g, json, joints, newJoint, addNode, motionKeys } = kit, movers = new Map(), glance = doc.face.glance.on && avatar.glance;
-  for (const pick of doc.picks.filter(moving)) {
+  const loose = new Map(); // shapes that go to a mover of a world object, sorted by mover and material
+  for (const pick of allMoving(avatar, doc)) {
+    if (isFree(avatar, pick)) { movers.set(pick.id, addMovers(kit, worldMovers(avatar, doc, pick), pick)); continue; }
     const list = pieceMovers(avatar, pick).map((x, i) => {
       const node = { name: `Moving_${pick.id}_${i}`, translation: x.place.t.toArray(), rotation: x.place.r.toArray(), scale: x.place.s.toArray() };
       const holder = addNode(x.parent, node), joint = joints.length, mover = newJoint(holder, { name: `${node.name}_Move` }, x.place.world);
@@ -110,7 +121,9 @@ function addShapes(kit, avatar, live, doc, files) {
         return out.push(prim);
       }
       for (const item of items) {
-        const material = materialFor(item.target, entry.material, { m, p }), data = build(avatar, m, p, item, more), move = moving(item.pick) && movers.get(item.pick.id);
+        const material = materialFor(item.target, entry.material, { m, p }), move = moving(item.pick) && movers.get(item.pick.id);
+        if (move?.free) { collect(loose, move, movedShapes(avatar, m, p, item, move.list), material, json.nodes[node]); continue; }
+        const data = build(avatar, m, p, item, more);
         const rest = { ...prim, material, extras: prim.extras };
         delete rest.extensions;
         if (!move) { out.push({ ...rest, ...writeShape(g, data) }); continue; }
@@ -140,6 +153,57 @@ function addShapes(kit, avatar, live, doc, files) {
     for (const p of out) p.extras = { ...p.extras, targetNames: names };
     for (const n of json.nodes) if (n.mesh === m && n.weights) n.weights = [...n.weights, 0, 0];
   }
+  for (const x of loose.values()) x.write(joinShapes(x.shapes).map(d => ({ ...x.material !== undefined && { material: x.material }, ...writeShape(g, d) })), x.extras);
+}
+// The groups of a moving part in a world object. Stiff ones are nodes, bending ones are joints of a skin. All of them stand at the top
+// of the scene, or below the node that the file itself moves.
+function addMovers(kit, list, pick) {
+  const { json, key, addNode, motionKeys, loop, beat } = kit, scene = json.scenes[json.scene ?? 0], top = node => scene.nodes.push(json.nodes.push(node) - 1) && json.nodes.length - 1;
+  const name = `Moving_${pick.name ?? pick.part}`, skins = new Map();
+  kit.moved = true;
+  const nodes = list.map((x, i) => {
+    const at = { name: `${name}_${i + 1}`, translation: x.place.t.toArray(), rotation: x.place.r.toArray(), scale: x.place.s.toArray() };
+    if (!x.sway) {
+      const holder = x.parent === null ? kit.movingTop ??= top({ name: 'Moving parts' }) : x.parent, mover = addNode(addNode(holder, at), { name: `${name}_${i + 1}_Move` });
+      motionKeys(mover, pick, x);
+      return { mover };
+    }
+    const id = `${x.parent}`, skin = skins.get(id) ?? skins.set(id, { joints: [], inverse: [], meshes: [], root: x.parent ?? top({ name: `${name}_Joints` }) }).get(id), first = skin.joints.length, times = swayTimes(pick, loop, beat);
+    let parent = addNode(skin.root, at);
+    for (let k = 0; k <= x.sway.joints; k++) {
+      if (k) {
+        parent = addNode(parent, { name: `${at.name}_Bend_${k}`, translation: [0, k > 1 ? x.sway.step : 0, 0] });
+        key(times, times.flatMap(t => swayAt(pick, t, loop, x, k - 1, beat)), 'VEC4', { node: parent, path: 'rotation' });
+      }
+      skin.joints.push(parent);
+      skin.inverse.push(...x.place.world.clone().multiply(new THREE.Matrix4().makeTranslation(0, Math.max(0, k - 1) * x.sway.step, 0)).invert().toArray());
+    }
+    return { skin, first };
+  });
+  if (skins.size) (kit.late ??= []).push(() => {
+    for (const s of skins.values()) if (s.meshes.length) {
+      const i = (json.skins ??= []).push({ joints: s.joints, inverseBindMatrices: kit.g.accessor(Float32Array.from(s.inverse), 'MAT4') }) - 1;
+      for (const n of s.meshes) json.nodes[n].skin = i;
+    }
+  });
+  const hang = (node, primitives, extras) => ({ ...node, ...extras && { extras }, mesh: json.meshes.push({ name, primitives }) - 1 });
+  return { free: true, list, nodes, key: pick.id, write: n => n.skin ? (primitives, extras) => n.skin.meshes.push(top(hang({ name }, primitives, extras))) : (primitives, extras) => addNode(n.mover, hang({ name: 'Moving piece' }, primitives, extras)) };
+}
+function collect(loose, move, shapes, material, node) {
+  const kept = Object.entries(node.extras ?? {}).filter(([k]) => k.startsWith('mes_')), extras = kept.length ? Object.fromEntries(kept) : undefined; // what you can walk through stays that way
+  for (const { mover, data } of shapes) {
+    const n = move.nodes[mover.i], id = JSON.stringify([move.key, n.skin ? mover.parent : mover.i, material, extras]);
+    if (n.skin) data.attrs.JOINTS_0.a.forEach((j, i, a) => { if (data.attrs.WEIGHTS_0.a[i]) a[i] = j + n.first; });
+    (loose.get(id) ?? loose.set(id, { material, extras, shapes: [], write: move.write(n) }).get(id)).shapes.push(data);
+  }
+}
+// Shapes that were moved elsewhere leave empty meshes behind.
+function dropLostMeshes(json) {
+  const used = new Set(json.nodes.map(n => n.mesh)), at = new Map();
+  if (json.meshes.every((_, i) => used.has(i))) return;
+  json.meshes = json.meshes.filter((_, i) => used.has(i) && at.set(i, at.size));
+  for (const n of json.nodes) if (n.mesh !== undefined) n.mesh = at.get(n.mesh);
+  for (const a of json.animations ?? []) for (const c of a.channels) { const p = c.target.extensions?.KHR_animation_pointer; if (p) p.pointer = p.pointer.replace(/^\/meshes\/(\d+)/, (all, i) => at.has(+i) ? `/meshes/${at.get(+i)}` : all); }
 }
 // True while something else still needs the material as it was.
 function pieceKeepsOriginal(doc, part) { return doc.picks.some(k => k.part === part && !isTouched(doc, k.id) && k.kind === 'piece'); }
@@ -149,8 +213,8 @@ function addPicture({ g, json, waiting }, key, make, { alpha, clamp } = {}) {
   if (known.has(key)) return known.get(key);
   const canvas = make(), image = { mimeType: alpha ? 'image/png' : 'image/jpeg', name: key.split(',')[0] };
   waiting.push(new Promise((ok, no) => canvas.toBlob(async b => { try { image.bufferView = g.view(new Uint8Array(await b.arrayBuffer())); ok(); } catch (e) { no(e); } }, image.mimeType, 0.93)));
-  const wrap = clamp ? 33071 : 10497;
-  const sampler = (json.samplers ??= []).push({ magFilter: 9729, minFilter: 9987, wrapS: wrap, wrapT: wrap }) - 1;
+  const wrap = clamp ? 33071 : 10497; // smaller copies would lose the clear edge of a sticker, and its colour would run on
+  const sampler = (json.samplers ??= []).push({ magFilter: 9729, minFilter: clamp ? 9729 : 9987, wrapS: wrap, wrapT: wrap }) - 1;
   const index = (json.textures ??= []).push({ sampler, source: (json.images ??= []).push(image) - 1 }) - 1;
   known.set(key, index);
   return index;
@@ -378,12 +442,11 @@ function addSwarms({ g, json, worlds, loop, key, addNode, newJoint }, swarms, ta
   const at = placeIn(json, worlds[root], new THREE.Vector3());
   const holder = addNode(root, { name: 'Particles', translation: at.t.toArray(), rotation: at.r.toArray(), scale: at.s.toArray() });
   swarms.forEach((s, n) => {
-    const shape = swarmShape(s.kind), material = json.materials.push(swarmMaterial(s)) - 1;
+    const shape = swarmShape(s.kind, s), material = json.materials.push(swarmMaterial(s)) - 1;
     plainMaterial(json, json.materials[material].name);
-    const mesh = json.meshes.push({ name: `Particles_${s.kind}`, primitives: [{ material, attributes: { POSITION: g.accessor(shape.position, 'VEC3'), NORMAL: g.accessor(shape.normal, 'VEC3') }, indices: g.accessor(shape.index, 'SCALAR') }] }) - 1;
-    const count = Math.round(loop * keysPerSecond(s)), times = Array.from({ length: count + 1 }, (_, i) => loop * i / count);
+    const mesh = json.meshes.push({ name: `Particles_${s.kind}`, primitives: [{ material, attributes: { POSITION: g.accessor(shape.position, 'VEC3'), NORMAL: g.accessor(shape.normal, 'VEC3'), ...shape.colour && { COLOR_0: g.accessor(shape.colour, 'VEC3') } }, indices: g.accessor(shape.index, 'SCALAR') }] }) - 1;
     for (let i = 0; i < s.count; i++) {
-      const poses = times.map((t, k) => swarmPose(s, i, k === count ? 0 : t, loop, tall)), first = poses[0];
+      const times = swarmTimes(s, i, loop), poses = times.map(t => swarmPose(s, i, t === loop ? 0 : t, loop, tall)), first = poses[0];
       // Turns must take the short way round.
       poses.forEach((p, k) => { if (k && p.r.reduce((d, v, j) => d + v * poses[k - 1].r[j], 0) < 0) p.r = p.r.map(v => -v); });
       const world = at.world.clone().multiply(new THREE.Matrix4().compose(new THREE.Vector3(...first.t), new THREE.Quaternion(...first.r), new THREE.Vector3(...first.s)));
@@ -396,7 +459,7 @@ function addSwarms({ g, json, worlds, loop, key, addNode, newJoint }, swarms, ta
 /* ---------- music ---------- */
 function addMusic(g, music, node) {
   const { json } = g, NAME = 'KHR_audio_emitter';
-  for (const n of json.nodes) if (n.extensions?.[NAME]) { delete n.extensions[NAME]; if (!Object.keys(n.extensions).length) delete n.extensions; }
+  for (const n of [...json.nodes, ...json.scenes ?? []]) if (n.extensions?.[NAME]) { delete n.extensions[NAME]; if (!Object.keys(n.extensions).length) delete n.extensions; }
   (json.extensions ??= {})[NAME] = {
     audio: [{ bufferView: g.view(music.bytes), mimeType: music.mime, name: music.name }],
     sources: [{ audio: 0, gain: 1, loop: true, autoplay: true, autoPlay: true }],

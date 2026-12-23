@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>REM's VRM Editor</title>
-<meta name="claude:search" content="A 3D workspace for VRM avatars that runs in the browser. Drop in an avatar to see it in 3D, give it a looping face animation, put pictures on it as stickers, select parts, loose pieces or painted areas and change their colour, material and glow, attach moving objects and wings, add particles and a song that lights can follow, film a clip, edit GLB world objects the same way, lower the triangle count of avatars and GLB files, and export it for the game MEs. A 3D stage with a loop timeline and a side panel of controls.">
+<meta name="claude:search" content="A 3D workspace for VRM avatars that runs in the browser. Drop in an avatar to see it in 3D, give it a looping face animation, put pictures on it as stickers, select parts, loose pieces or painted areas and change their colour, material and glow, attach moving objects and wings, add particles and a song that lights can follow, film a clip, give it seasonal clothes colours and hair physics, edit GLB world objects the same way, paint lamp light into houses, place sounds, make parts sway or spin, lower the triangle count of avatars and GLB files, and export it for the game MEs. A 3D stage with a loop timeline and a side panel of controls.">
 <link rel="stylesheet" href="style.css">
 <script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
 </head>
@@ -57,10 +57,10 @@
   <section id="panel">
     <nav role="tablist" aria-label="Tools">
       <button role="tab" data-tab="face">Face</button><button role="tab" data-tab="look">Look</button><button role="tab" data-tab="objects">Objects</button>
-      <button role="tab" data-tab="extras">Extras</button><button role="tab" data-tab="music">Music</button><button role="tab" data-tab="check">Check</button>
+      <button role="tab" data-tab="extras">Extras</button><button role="tab" data-tab="music">Music</button><button role="tab" data-tab="place">World</button><button role="tab" data-tab="check">Check</button>
     </nav>
     <div id="tab-face" class="tab"></div><div id="tab-look" class="tab" hidden></div><div id="tab-objects" class="tab" hidden></div>
-    <div id="tab-extras" class="tab" hidden></div><div id="tab-music" class="tab" hidden></div><div id="tab-check" class="tab" hidden></div>
+    <div id="tab-extras" class="tab" hidden></div><div id="tab-music" class="tab" hidden></div><div id="tab-place" class="tab" hidden></div><div id="tab-check" class="tab" hidden></div>
     <p id="saved"></p>
   </section>
 </main>
