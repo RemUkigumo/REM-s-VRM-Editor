@@ -19,10 +19,11 @@ export const PRESETS = {
   latex: { label: 'Latex', metal: 0, rough: 0.28, coat: 1 },
   velvet: { label: 'Velvet', metal: 0, rough: 0.9, sheen: 1 },
 };
+// Some materials bring a colour. The visitor's own colour waits in `own` and comes back with the next material that has none.
 export const newLook = (preset = 'original', old = {}) => {
-  const { label, ...values } = PRESETS[preset];
-  const colour = values.colour ?? old.colour ?? '#8fcdf5';
-  return { glowColour: '#ff2fa0', pattern: null, effect: null, ...old, ...plain, ...(values.amount === undefined && old.amount ? { amount: old.amount } : {}), ...values, colour, preset };
+  const { label, ...values } = PRESETS[preset], { own: kept, ...rest } = old, last = PRESETS[old.preset];
+  const own = last?.colour && old.colour === last.colour ? kept : old.colour ? { colour: old.colour, amount: old.amount } : undefined;
+  return { glowColour: '#ff2fa0', pattern: null, effect: null, ...rest, ...plain, colour: '#8fcdf5', ...own, ...values, ...(values.colour && own ? { own } : {}), preset };
 };
 export const isPlain = look => !look || look.shade === 'original' && !look.amount && !look.glow && !look.pattern && !look.effect;
 

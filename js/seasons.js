@@ -94,6 +94,8 @@ export function dressUp(doc, avatar) {
       const now = lookOf(doc, id), mine = !isPlain(now);
       if (mine && !s.over) { told.kept++; continue; }
       const [base, second] = all[p.role], look = { ...newLook(), ...structuredClone(now ?? {}), colour: base, amount: s.strong, tones: { base, second, deep: all.deep, light: all.light } };
+      if (look.glow) look.glowColour = base; // neon outshines the colour below it
+      if (look.effect?.type === 'glow') look.effect.colour = base;
       s.was[id] = doc.looks[id] ? structuredClone(doc.looks[id]) : null; s.made[id] = look; doc.looks[id] = structuredClone(look); told.parts++;
     }
   }
